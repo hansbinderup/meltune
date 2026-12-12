@@ -1,0 +1,1 @@
+option('tools', type: 'boolean', value: false, description: 'Build the meltune binary and self test when used as a subproject')
