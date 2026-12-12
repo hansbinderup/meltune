@@ -8,6 +8,7 @@ A Texel style tuner for hand crafted chess evaluations that any engine can plug 
 * **Engine agnostic.** The engine writes its traces to a `.mlt` file once. The `meltune` binary tunes that file, with no engine code involved. Engines in other languages only need to write the (simple) file format below.
 * **Fast.** Positions are stored as sparse coefficients in one contiguous array and tuned with mini-batches on all cores.
 * **Modern optimisation.** Adam, AdamW or NAdam, step or cosine learning rate schedules with warmup, MSE or cross entropy loss, a fitted K, blending of game results with search scores, a validation set with early stopping, and the best validation parameters are kept.
+* **SPSA for search parameters.** `meltune spsa` tunes the parameters you can only measure by playing games (search margins, reductions, time management), with fastchess playing the games. It reads the OpenBench SPSA input format, and its default method reached the same strength as OpenBench style SPSA with about a third of the games in our simulations. Chess960 is supported.
 * **Numbers for the humans.** A live dashboard while tuning, plus per term standard errors, coverage and a per table report: which terms the data actually determines, which are noise, and how far the tune moved from the engine's current values.
 
 Header only, C++20, no dependencies: the parallel loops run on a small `std::jthread` pool (`meltune/parallel.h`), no OpenMP needed.
@@ -80,6 +81,60 @@ meltune tune traces.mlt --json results.json
 `info` replays every position with the engine's current values and compares it to the static evaluation. A deviation of a few points (integer rounding) means the traces are right. A larger one means a term isn't traced, or a scaling is missing from the factors.
 
 Write the tuned values back into the engine from `results.json`, or use the library and write your own source file directly from `meltune::Result` (Meltdown writes its `tuned_terms.h` this way, see `tuner/src` in Meltdown).
+
+## SPSA: tuning search parameters
+
+Texel tuning only works for the evaluation. Search margins, reductions and time management can only be measured by playing games, which is what SPSA does: every step nudges all parameters at once in random directions, plays game pairs between the two versions, and moves towards the one that scored better.
+
+```
+meltune spsa --engine ./my-engine-spsa --params params.txt --tc 8+0.08 --book 8moves_v3.pgn --option Hash=16
+```
+
+* **Parameters** come from an OpenBench SPSA input file (`name, int, value, min, max, c_end, r_end`), or, without `--params`, from the engine's UCI spin options (except Hash, Threads etc.).
+* **Games** are played by [fastchess](https://github.com/Disservin/fastchess) (`--fastchess` if it's not on `PATH`). Each pair plays the same opening with the colours swapped, which cancels most of the opening luck.
+* **Resuming:** the state is saved after every step (`--state`, default `spsa-state.txt`) and an interrupted run continues from it. The current values are always in `--out` (default `spsa-values.txt`) in the OpenBench format.
+* **Chess960:** `--variant frc` plays all 960 starting positions (or `--book` with your own FRC openings). The engine must support `UCI_Chess960`.
+* **Live dashboard:** progress, games per second, the results of the last step, and every parameter's start value, current value and trajectory.
+
+### Methods
+
+| `--method` | |
+|---|---|
+| `adam` (default) | Several perturbations per step (`--perturbations`, default 4), played in parallel. Their gradients are averaged and fed to Adam, so every parameter gets a step size that adapts to how noisy its gradient is. |
+| `openbench` | The update rule and schedules of [OpenBench](https://github.com/AndyGrant/OpenBench), with the same meaning of `c_end` and `r_end`, so settings and results carry over. |
+| `rspsa` | RPROP step sizes ([Kocsis & Szepesvári](https://dke.maastrichtuniversity.nl/m.winands/documents/RSPSA.pdf)): a parameter's step grows while its gradient keeps its sign and shrinks when it flips. |
+
+`tests/spsa_sim.cpp` compares the methods on simulated engines whose strength is a known function of 30 parameters, starting up to 20% of each range away from the optimum (47.5 Elo to gain on average):
+
+| games | openbench | adam (x4) | rspsa (x4) |
+|---|---|---|---|
+| 5,000 | +4.2 | +15.0 | +6.3 |
+| 20,000 | +14.6 | +33.8 | +21.3 |
+| 80,000 | +35.7 | +38.4 | +39.8 |
+
+Adam gets to what OpenBench reaches in 80,000 games in about 25,000. This is a simulation: real engines have more interactions between the parameters, so treat it as a guide.
+
+### Engine side
+
+Any engine that exposes its parameters as UCI spin options works. `meltune/tunable.h` makes that a one-liner, and keeps the parameters `constexpr` in normal builds:
+
+```cpp
+#include "meltune/tunable.h"
+
+#define MY_TUNABLES(X)                     \
+    X(rfpMargin, int, 81, 0, 150, 10)      \
+    X(lmrDivisor, int, 220, 100, 400, 15)
+    //  name,  type, value, min, max, c_end
+
+namespace params {
+MELTUNE_DECLARE_TUNABLES(MY_TUNABLES)   // constexpr - or mutable when MELTUNE_SPSA is defined
+inline constexpr auto s_tunables = MELTUNE_TUNABLE_INFOS(MY_TUNABLES);
+}
+
+// uci:       for (const auto& line : meltune::uciOptionLines(params::s_tunables)) print(line);
+// setoption: meltune::setTunable(params::s_tunables, name, value);
+// openbench: print(meltune::openBenchInput(params::s_tunables));
+```
 
 ## Adding meltune to an engine
 

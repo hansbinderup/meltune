@@ -30,6 +30,19 @@ if(MELTUNE_BUILD_TOOLS)
   enable_testing()
   add_test(NAME selftest COMMAND meltune-selftest)
 
+  add_executable(meltune-spsa-sim tests/spsa_sim.cpp)
+  target_link_libraries(meltune-spsa-sim PRIVATE meltune)
+  add_test(NAME spsa-sim COMMAND meltune-spsa-sim --quick)
+
+  add_executable(meltune-tunable-test tests/tunable_test.cpp)
+  target_link_libraries(meltune-tunable-test PRIVATE meltune)
+  add_test(NAME tunable COMMAND meltune-tunable-test)
+
+  add_executable(meltune-tunable-test-spsa tests/tunable_test.cpp)
+  target_link_libraries(meltune-tunable-test-spsa PRIVATE meltune)
+  target_compile_definitions(meltune-tunable-test-spsa PRIVATE MELTUNE_SPSA)
+  add_test(NAME tunable-spsa COMMAND meltune-tunable-test-spsa)
+
   install(TARGETS meltune-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 

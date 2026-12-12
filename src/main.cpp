@@ -6,6 +6,7 @@
  */
 
 #include "meltune/meltune.h"
+#include "spsa_command.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -19,7 +20,8 @@ void printUsage()
 {
     std::printf("usage:\n"
                 "  meltune info <data.mlt> [--positions N]\n"
-                "  meltune tune <data.mlt> [options]\n\n%s",
+                "  meltune tune <data.mlt> [options]\n"
+                "  meltune spsa --engine <path> [options]    (see meltune spsa --help)\n\n%s",
         meltune::s_optionsHelp.data());
 }
 
@@ -113,6 +115,10 @@ int main(int argc, char** argv)
     std::vector<std::string> args(argv + 1, argv + argc);
 
     try {
+        if (!args.empty() && args[0] == "spsa") {
+            return spsa_command::runSpsa({ args.begin() + 1, args.end() });
+        }
+
         if (std::ranges::any_of(args, [](const auto& a) { return a == "help" || a == "--help" || a == "-h"; })) {
             printUsage();
             return 0;

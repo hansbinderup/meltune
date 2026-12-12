@@ -29,4 +29,12 @@ if not meson.is_subproject() or get_option('tools')
   selftest = executable('meltune-selftest', 'tests/selftest.cpp',
     dependencies: meltune_dep)
   test('selftest', selftest)
+
+  spsa_sim = executable('meltune-spsa-sim', 'tests/spsa_sim.cpp',
+    dependencies: meltune_dep)
+  test('spsa-sim', spsa_sim, args: ['--quick'])
+
+  test('tunable', executable('meltune-tunable-test', 'tests/tunable_test.cpp', dependencies: meltune_dep))
+  test('tunable-spsa', executable('meltune-tunable-test-spsa', 'tests/tunable_test.cpp',
+    dependencies: meltune_dep, cpp_args: ['-DMELTUNE_SPSA']))
 endif
