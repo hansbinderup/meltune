@@ -2,6 +2,8 @@
 
 A Texel style tuner for hand crafted chess evaluations that any engine can plug into. Born in the [Meltdown](https://github.com/hansbinderup/meltdown-chess-engine) chess engine.
 
+![meltune tuning Meltdown's evaluation](docs/dashboard.gif)
+
 * **Zero cost for the engine.** The engine only includes `meltune/trace.h`. Its trace macros expand to nothing unless `MELTUNE_TRACING` is defined, so the evaluation of a normal build is untouched (for Meltdown the `.text` section of the engine is byte for byte identical with and without meltune).
 * **Engine agnostic.** The engine writes its traces to a `.mlt` file once. The `meltune` binary tunes that file, with no engine code involved. Engines in other languages only need to write the (simple) file format below.
 * **Fast.** Positions are stored as sparse coefficients in one contiguous array and tuned with mini-batches on all cores.
