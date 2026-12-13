@@ -311,17 +311,7 @@ private:
             lines.push_back(std::format("  \x1b[2m... {} more in {}\x1b[0m", params.size() - rows, m_options.out));
         }
 
-        std::string out;
-        if (m_drawn > 0) {
-            out += std::format("\x1b[{}F", m_drawn);
-        }
-        for (const auto& l : lines) {
-            out += l + "\x1b[K\n";
-        }
-        out += "\x1b[J";
-        std::fwrite(out.data(), 1, out.size(), stdout);
-        std::fflush(stdout);
-        m_drawn = lines.size();
+        meltune::detail::drawFrame(std::move(lines), m_drawn);
     }
 
     const Options& m_options;

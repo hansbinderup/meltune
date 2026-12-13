@@ -135,3 +135,18 @@ TEST_CASE("the plain dashboard prints a line per epoch", "[output]")
     meltune::Tuner tuner(data, config);
     CHECK_NOTHROW(tuner.run(dashboard));
 }
+
+TEST_CASE("dashboard lines are cut to the terminal width", "[output][dashboard]")
+{
+    using meltune::detail::truncateVisible;
+    CHECK(truncateVisible("hello", 10) == "hello");
+    CHECK(truncateVisible("hello world", 5) == "hello\x1b[0m");
+
+    /* escape codes don't count, and are kept whole */
+    CHECK(truncateVisible("\x1b[1m\x1b[36mabc\x1b[0mdef", 4) == "\x1b[1m\x1b[36mabc\x1b[0md\x1b[0m");
+    CHECK(truncateVisible("\x1b[32mab\x1b[0m", 2) == "\x1b[32mab\x1b[0m");
+
+    /* utf-8 characters (bars, sparklines) count once and are never split */
+    CHECK(truncateVisible("██▆▅x", 3) == "██▆\x1b[0m");
+    CHECK(truncateVisible("Δ", 1) == "Δ");
+}

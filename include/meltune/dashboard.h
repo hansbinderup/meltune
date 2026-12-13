@@ -16,12 +16,93 @@
 #include <format>
 #include <numeric>
 #include <string>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <vector>
 
 namespace meltune {
 
 namespace detail {
+
+struct TerminalSize {
+    size_t columns = 0;
+    size_t rows = 0;
+};
+
+/* 0 x 0 when stdout isn't a terminal */
+inline TerminalSize terminalSize()
+{
+    winsize w {};
+    if (ioctl(fileno(stdout), TIOCGWINSZ, &w) != 0 || w.ws_col == 0) {
+        return {};
+    }
+    return { w.ws_col, w.ws_row };
+}
+
+/* cuts a line to a visible width - ansi escape codes don't count, utf-8 characters count once */
+inline std::string truncateVisible(const std::string& s, size_t width)
+{
+    std::string out;
+    size_t visible = 0;
+    bool cut = false;
+    for (size_t i = 0; i < s.size(); i++) {
+        const char c = s[i];
+        if (c == '\x1b') {
+            /* copy the whole escape sequence: ESC [ ... final byte */
+            const size_t start = i;
+            i++;
+            if (i < s.size() && s[i] == '[') {
+                i++;
+                while (i < s.size() && !(s[i] >= 0x40 && s[i] <= 0x7e)) {
+                    i++;
+                }
+            }
+            out.append(s, start, i - start + 1);
+            continue;
+        }
+        if ((c & 0xC0) != 0x80) {
+            if (visible == width) {
+                cut = true;
+                break;
+            }
+            visible++;
+        }
+        out += c;
+    }
+    if (cut) {
+        out += "\x1b[0m";
+    }
+    return out;
+}
+
+/*
+ * draws a frame over the previous one (lastLines: the lines drawn last time, updated)
+ * every line is cut to the terminal width and the frame to its height: a line that wraps or a
+ * frame that scrolls would move the cursor somewhere the next frame doesn't expect, and every
+ * frame would end up below the previous one instead of over it
+ */
+inline void drawFrame(std::vector<std::string> lines, size_t& lastLines)
+{
+    const auto size = terminalSize();
+    if (size.rows > 1 && lines.size() > size.rows - 1) {
+        lines.resize(size.rows - 1);
+    }
+
+    std::string out;
+    if (lastLines > 0) {
+        out += std::format("\x1b[{}F", lastLines); /* back to the first line of the previous frame */
+    }
+    for (const auto& line : lines) {
+        /* one column spare: writing the last column makes some terminals wrap */
+        out += size.columns > 1 ? truncateVisible(line, size.columns - 1) : line;
+        out += "\x1b[K\n";
+    }
+    out += "\x1b[J"; /* clear anything left from a taller frame */
+
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    std::fflush(stdout);
+    lastLines = lines.size();
+}
 
 inline std::string formatDuration(double seconds)
 {
@@ -436,20 +517,7 @@ private:
             lines.push_back(std::format("  {}{}{}", dim, m_status, reset));
         }
 
-        std::string out;
-        if (m_drawnLines > 0) {
-            out += std::format("\x1b[{}F", m_drawnLines); /* back to the first line of the previous frame */
-        }
-
-        for (const auto& line : lines) {
-            out += line;
-            out += "\x1b[K\n";
-        }
-
-        out += "\x1b[J"; /* clear anything left from a taller frame */
-        std::fwrite(out.data(), 1, out.size(), stdout);
-        std::fflush(stdout);
-        m_drawnLines = lines.size();
+        detail::drawFrame(std::move(lines), m_drawnLines);
     }
 
     DashboardOptions m_options;
