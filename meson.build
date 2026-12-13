@@ -45,6 +45,9 @@ if not meson.is_subproject()
     'tests/unit/test_options.cpp',
     'tests/unit/test_output.cpp',
     'tests/unit/test_spsa.cpp',
+    'tests/unit/test_book.cpp',
+    'tests/unit/test_header.cpp',
+    'tests/unit/test_engine.cpp',
     dependencies: [meltune_dep, catch2_dep])
   test('unit', unit_tests, timeout: 600, args: ['--reporter', 'console', '--durations', 'yes'])
 

@@ -5,7 +5,7 @@ A Texel style tuner for hand crafted chess evaluations that any engine can plug 
 ![meltune tuning Meltdown's evaluation](docs/dashboard.gif)
 
 * **Zero cost for the engine.** The engine only includes `meltune/trace.h`. Its trace macros expand to nothing unless `MELTUNE_TRACING` is defined, so the evaluation of a normal build is untouched (for Meltdown the `.text` section of the engine is byte for byte identical with and without meltune).
-* **Engine agnostic.** The engine writes its traces to a `.mlt` file once. The `meltune` binary tunes that file, with no engine code involved. Engines in other languages only need to write the (simple) file format below.
+* **Engine agnostic.** An engine gets a complete tuner from one call (`meltune::runTuner`): it only says how to trace a position and how its tuned values look as source code. Or it writes its traces to a `.mlt` file once and the `meltune` binary tunes that file, with no engine code involved. Engines in other languages only need to write the (simple) file format below.
 * **Fast.** Positions are stored as sparse coefficients in one contiguous array and tuned with mini-batches on all cores.
 * **Modern optimisation.** Adam, AdamW or NAdam, `--epochs auto` (the tuner decides when it has converged or starts to overfit), step or cosine learning rate schedules with warmup, MSE or cross entropy loss, a fitted K, blending of game results with search scores, a validation set with early stopping, and the best validation parameters are kept.
 * **Non linear terms.** Terms whose sum goes through a curve, like a king danger score that is squared, and complexity (initiative) terms that scale the score towards a draw, are tuned with exact gradients (see [Non linear terms](#non-linear-terms-king-safety) and [Complexity](#complexity-initiative)).
@@ -44,14 +44,81 @@ MELTUNE_TRACE(g_trace.knightMobility[moves] += us == White ? 1 : -1;)
 
 Wrapping this in the engine's own `ADD_SCORE` style macro keeps the evaluation readable (see `src/evaluation/term_methods.h` in [Meltdown](https://github.com/hansbinderup/meltdown-chess-engine)). Anything inside `MELTUNE_TRACE(...)` disappears completely in normal builds.
 
-### 3. Export the traces (tracing build only)
+### 3. Build the engine's tuner (tracing build only)
+
+The quickest way is `meltune::runTuner`: the engine says how to trace one position and how its tuned values look as source code, and gets a complete tuner binary with book reading, tracing on all cores, the live dashboard, every option below and a source file that is rewritten at every checkpoint.
+
+```cpp
+#include "meltune/engine.h"
+
+MELTUNE_TRACE(inline thread_local Trace g_trace {};)  // thread_local: books are traced on all cores
+
+int main(int argc, char** argv)
+{
+    meltune::EngineTuner tuner {
+        .name = "my-tuner",
+        .title = "MY ENGINE TUNER",
+        .defaultBook = "data/book.txt",
+        .layout = [] {
+            auto layout = meltune::Layout::fromInfos(s_termInfos);
+            for (size_t i = 0; i < layout.parameters(); i++)
+                layout.setCurrent(i, currentMg(i), currentEg(i)); // the values the engine uses now
+            return layout;
+        },
+        .trace = [](const meltune::BookLine& line, meltune::PositionSink& sink) {
+            const auto position = parseFen(line.fen);
+            if (!position)
+                return false;                              // counted and skipped
+
+            g_trace = {};
+            const int eval = evaluate(*position);          // fills g_trace
+            sink.add({
+                .mgFactor = phase / 24.0f,                 // everything the engine multiplies the mg sum with
+                .egFactor = (24 - phase) / 24.0f * egScale,
+                .staticEval = whitePovEval,
+                .offset = 0.0f,                            // untraced (or non linear) part of the eval, white's pov
+            }, meltune::flatTrace(g_trace));
+            return true;
+        },
+        .output = "src/tuned_terms.h",
+        .header = {
+            .prologue = "// tuned by meltune on {date}: K {k}, epoch {epoch}, validation loss {validation_loss}\n"
+                        "constexpr Weights s_weights = {{\n",
+            .entry = "S({mg}, {eg}), ",                    // one entry per value; the defaults write one line per table
+            .epilogue = "}};\n",
+        },
+        .defaults = [](meltune::Options& options) { options.config.K = 3.0; }, // engine defaults, before the command line
+    };
+
+    return meltune::runTuner(tuner, argc, argv);
+}
+```
+
+```
+my-tuner [book|data.mlt] [options]   trace the book (or load a traced file), tune and write src/tuned_terms.h
+my-tuner export [book] <out.mlt>     only trace the book - tune the file later
+my-tuner info [book|data.mlt]        data set summary, trace check and fitted K
+```
+
+**Books** can be in any of the common formats; results are always from white's point of view:
+
+```
+<fen> [1.0]                  lichess / zurichess style (1.0, 0.5, 0.0)
+<fen> [0.5] 37               the same with a search score in engine units (for --lambda)
+<fen> c9 "1-0";              EPD
+<fen> | 37 | 1.0             fen | score | wdl
+```
+
+The result and score come from the book, `sink.add` takes the rest. Books are read in blocks and traced on all threads, and the positions keep the book's order, so the data is identical for any thread count. The trace function is called from several threads at once: keep the trace and anything else the evaluation changes per thread (`thread_local`, or one evaluator object per thread).
+
+The source file is a set of templates: `prologue` and `epilogue` (with `{date}`, `{time}`, `{k}`, `{epoch}`, `{train_loss}`, `{validation_loss}`, `{lr}`, `{positions}`), `tableBegin` / `tableEnd` (`{name}`, `{size}`) and `entry` (`{name}`, `{index}`, `{mg}`, `{eg}`), plus `entriesPerLine` and `decimals`. `{{` and `}}` are literal braces. `--output FILE` writes it somewhere else.
+
+### 3b. Or only export the traces
+
+Engines that want their own driver, or that are written in another language, write the traces to a `.mlt` file and tune it with the `meltune` binary:
 
 ```cpp
 #include "meltune/dataset.h"
-
-auto layout = meltune::Layout::fromInfos(s_termInfos);
-for (size_t i = 0; i < layout.parameters(); i++)
-    layout.setCurrent(i, currentMg(i), currentEg(i)); // the values the engine uses now
 
 meltune::TraceWriter writer("traces.mlt", layout);
 
@@ -62,13 +129,15 @@ for (each position in the book) {
     writer.add({
         .result = result,          // 1.0 / 0.5 / 0.0 from white's point of view
         .score = searchScore,      // optional: white's pov, used with --lambda
-        .mgFactor = phase / 24.0,  // everything the engine multiplies the mg sum with
+        .mgFactor = phase / 24.0,
         .egFactor = (24 - phase) / 24.0 * egScale,
-        .offset = 0.0f,            // untraced (or non linear) part of the eval, white's pov
+        .offset = 0.0f,
         .staticEval = whitePovEval,
     }, meltune::flatTrace(g_trace));
 }
 ```
+
+`meltune::traceBook` and `meltune::exportBook` (`meltune/book.h`) do the book reading and parallel tracing for your own driver too.
 
 The tuner reproduces the evaluation as `mgFactor * Σ w·mg + egFactor * Σ w·eg + offset` (plus the non linear groups below, if any). Put every scaling the evaluation does (phase, endgame scale factors, fifty move scaling) into the two factors, and everything the tuner should not touch into `offset`.
 
@@ -86,7 +155,7 @@ The inputs are ordinary terms from the same term list, so they get names, covera
 
 ```cpp
 // engine side: the danger terms are traced per king, from the defending king's point of view
-MELTUNE_TRACE(static inline std::array<TermTracer, 2> s_safetyTrace {};)
+MELTUNE_TRACE(inline thread_local std::array<TermTracer, 2> s_safetyTrace {};)
 #define ADD_DANGER(term, index, king, count) MELTUNE_TRACE(s_safetyTrace[king].term[index] += count;)
 
 // export: describe the group once in the layout
@@ -100,7 +169,7 @@ const std::array<meltune::GroupTrace, 2> groups {
     meltune::GroupTrace { kingSafety, +1, meltune::flatTrace(s_safetyTrace[White]) },
     meltune::GroupTrace { kingSafety, -1, meltune::flatTrace(s_safetyTrace[Black]) },
 };
-writer.add(info, meltune::flatTrace(g_trace), groups);
+writer.add(info, meltune::flatTrace(g_trace), groups);  // or sink.add(eval, ..., groups)
 ```
 
 A quadratic term has no gradient at 0, so with `--init zero` the group inputs still start from the engine's current values (the linear terms start from 0 as usual). `meltune info` prints the groups and the trace check covers them, so a wrong transform shows up as a deviation before you tune.
@@ -129,13 +198,13 @@ The complexity inputs are terms from the same term list. A phase only uses its o
 ### 4. Check and tune
 
 ```
-meltune info traces.mlt
-meltune tune traces.mlt --json results.json
+my-tuner info                     # or: meltune info traces.mlt
+my-tuner --epochs auto            # or: meltune tune traces.mlt --json results.json
 ```
 
 `info` replays every position with the engine's current values and compares it to the static evaluation. A deviation of a few points (integer rounding) means the traces are right. A larger one means a term isn't traced, or a scaling is missing from the factors.
 
-Write the tuned values back into the engine from `results.json`, or use the library and write your own source file directly from `meltune::Result` (Meltdown writes its `tuned_terms.h` this way, see `tuner/src` in Meltdown).
+An engine tuner writes its source file itself. With the `meltune` binary, take the tuned values from `results.json`, or format them with `meltune::writeHeader` (`meltune/header.h`). Meltdown's tuner (`tuner/src` in Meltdown) is a complete example of `runTuner`.
 
 ## SPSA: tuning search parameters
 
@@ -359,4 +428,4 @@ Files with the older `MELTUNE1` magic (no groups, no complexity) still load.
 
 ## Library
 
-`#include "meltune/meltune.h"` for everything. `meltune::Tuner` runs the training loop and reports to an `meltune::Observer` (`Dashboard`, `JsonlLogger` or your own). See `src/main.cpp` for the standalone binary and `tests/unit/test_tuner.cpp` for examples that tune synthetic evaluations.
+`#include "meltune/meltune.h"` for everything. `meltune::runTuner` (`meltune/engine.h`) is the complete engine tuner. Underneath, `meltune::traceBook` reads and traces books, `meltune::Tuner` runs the training loop and reports to an `meltune::Observer` (`Dashboard`, `JsonlLogger` or your own). See `src/main.cpp` for the standalone binary and `tests/unit/test_tuner.cpp` for examples that tune synthetic evaluations.

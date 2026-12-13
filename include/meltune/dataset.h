@@ -399,6 +399,8 @@ inline void writeInfo(std::FILE* f, const PositionInfo& info)
 
 }
 
+class Dataset;
+
 /*
  * streams traced positions to a .mlt file - used by the engine's tracing build
  * memory usage is constant, so arbitrarily large data sets can be exported
@@ -449,6 +451,9 @@ public:
 
         m_count++;
     }
+
+    /* writes all positions of a data set with the same layout */
+    void addFrom(const Dataset& data);
 
     size_t count() const
     {
@@ -597,23 +602,62 @@ public:
         pushInfo(other.info(i));
     }
 
+    /* appends all positions of another dataset with the same layout */
+    void append(const Dataset& other)
+    {
+        if (other.parameters() != parameters() || other.layout.groups.size() != layout.groups.size()) {
+            throw std::runtime_error("meltune: appending a data set with another layout");
+        }
+
+        const uint64_t coefficientBase = coefficients.size();
+        const uint64_t instanceBase = instances.size();
+        const uint64_t groupBase = groupCoefficients.size();
+        const uint64_t complexityBase = complexityCoefficients.size();
+
+        coefficients.insert(coefficients.end(), other.coefficients.begin(), other.coefficients.end());
+        groupCoefficients.insert(groupCoefficients.end(), other.groupCoefficients.begin(), other.groupCoefficients.end());
+        complexityCoefficients.insert(complexityCoefficients.end(), other.complexityCoefficients.begin(), other.complexityCoefficients.end());
+        for (auto instance : other.instances) {
+            instance.begin += groupBase;
+            instance.end += groupBase;
+            instances.push_back(instance);
+        }
+
+        for (const auto& [to, from] : { std::pair { &result, &other.result }, std::pair { &score, &other.score }, std::pair { &mgFactor, &other.mgFactor },
+                 std::pair { &egFactor, &other.egFactor }, std::pair { &offset, &other.offset }, std::pair { &staticEval, &other.staticEval } }) {
+            to->insert(to->end(), from->begin(), from->end());
+        }
+
+        for (size_t i = 1; i < other.begin.size(); i++) {
+            begin.push_back(coefficientBase + other.begin[i]);
+            instanceBegin.push_back(instanceBase + other.instanceBegin[i]);
+            complexityBegin.push_back(complexityBase + other.complexityBegin[i]);
+        }
+    }
+
+    /* writes position i to an open .mlt file */
+    void writePosition(std::FILE* f, size_t i) const
+    {
+        detail::writeInfo(f, info(i));
+        detail::writeCoefficients(f, coefficientsOf(i));
+
+        const auto inst = instancesOf(i);
+        detail::writeValue<uint8_t>(f, static_cast<uint8_t>(inst.size()));
+        for (const auto& instance : inst) {
+            detail::writeValue<uint16_t>(f, instance.group);
+            detail::writeValue<int8_t>(f, instance.sign);
+            detail::writeCoefficients(f, coefficientsOf(instance));
+        }
+        detail::writeCoefficients(f, complexityOf(i));
+    }
+
     void save(const std::string& path) const
     {
         const auto f = detail::openFile(path, "wb");
         detail::writeHeader(f.get(), layout);
 
         for (size_t i = 0; i < size(); i++) {
-            detail::writeInfo(f.get(), info(i));
-            detail::writeCoefficients(f.get(), coefficientsOf(i));
-
-            const auto inst = instancesOf(i);
-            detail::writeValue<uint8_t>(f.get(), static_cast<uint8_t>(inst.size()));
-            for (const auto& instance : inst) {
-                detail::writeValue<uint16_t>(f.get(), instance.group);
-                detail::writeValue<int8_t>(f.get(), instance.sign);
-                detail::writeCoefficients(f.get(), coefficientsOf(instance));
-            }
-            detail::writeCoefficients(f.get(), complexityOf(i));
+            writePosition(f.get(), i);
         }
     }
 
@@ -768,5 +812,18 @@ private:
         complexityBegin.push_back(complexityCoefficients.size());
     }
 };
+
+inline void TraceWriter::addFrom(const Dataset& data)
+{
+    if (data.parameters() != m_parameters || data.layout.groups.size() != m_groups) {
+        throw std::runtime_error("meltune: data set does not match the layout");
+    }
+
+    for (size_t i = 0; i < data.size(); i++) {
+        data.writePosition(m_file.get(), i);
+    }
+
+    m_count += data.size();
+}
 
 }

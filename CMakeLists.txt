@@ -47,7 +47,10 @@ if(MELTUNE_BUILD_TOOLS)
       tests/unit/test_tuner.cpp
       tests/unit/test_options.cpp
       tests/unit/test_output.cpp
-      tests/unit/test_spsa.cpp)
+      tests/unit/test_spsa.cpp
+      tests/unit/test_book.cpp
+      tests/unit/test_header.cpp
+      tests/unit/test_engine.cpp)
     target_link_libraries(meltune-unit-tests PRIVATE meltune Catch2::Catch2WithMain)
     add_test(NAME unit COMMAND meltune-unit-tests)
 

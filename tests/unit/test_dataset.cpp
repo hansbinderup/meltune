@@ -1,6 +1,6 @@
 /* data sets: transforms, complexity, the .mlt file format, shuffling and splitting */
 
-#include "helpers.h"
+#include "compare.h"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -35,28 +35,6 @@ void put(std::vector<uint8_t>& bytes, T value)
     bytes.insert(bytes.end(), raw, raw + sizeof(T));
 }
 
-void requireSamePositions(const meltune::Dataset& a, const meltune::Dataset& b)
-{
-    REQUIRE(a.size() == b.size());
-    REQUIRE(a.coefficients.size() == b.coefficients.size());
-    REQUIRE(a.instances.size() == b.instances.size());
-    REQUIRE(a.groupCoefficients.size() == b.groupCoefficients.size());
-    REQUIRE(a.complexityCoefficients.size() == b.complexityCoefficients.size());
-
-    for (size_t i = 0; i < a.size(); i++) {
-        REQUIRE(a.result[i] == b.result[i]);
-        REQUIRE(a.mgFactor[i] == b.mgFactor[i]);
-        REQUIRE(a.egFactor[i] == b.egFactor[i]);
-        REQUIRE(a.offset[i] == b.offset[i]);
-        REQUIRE(a.staticEval[i] == b.staticEval[i]);
-        REQUIRE((a.score[i] == b.score[i] || (std::isnan(a.score[i]) && std::isnan(b.score[i]))));
-        REQUIRE(a.begin[i + 1] == b.begin[i + 1]);
-    }
-    for (size_t i = 0; i < a.coefficients.size(); i++) {
-        REQUIRE(a.coefficients[i].index == b.coefficients[i].index);
-        REQUIRE(a.coefficients[i].weight == b.coefficients[i].weight);
-    }
-}
 
 }
 
@@ -158,7 +136,7 @@ TEST_CASE("data sets survive a save and load", "[dataset][file]")
             data.save(file.path());
             const auto loaded = meltune::Dataset::load(file.path());
 
-            requireSamePositions(data, loaded);
+            test::requireSamePositions(data, loaded);
             CHECK(loaded.hasScores() == scores);
             CHECK(loaded.layout.current == hidden);
             REQUIRE(loaded.layout.tables.size() == 2);
@@ -173,7 +151,7 @@ TEST_CASE("data sets survive a save and load", "[dataset][file]")
         data.save(file.path());
         const auto loaded = meltune::Dataset::load(file.path());
 
-        requireSamePositions(data, loaded);
+        test::requireSamePositions(data, loaded);
         REQUIRE(loaded.layout.groups.size() == 1);
         const auto& group = loaded.layout.groups[0];
         CHECK(group.name == "king safety");
@@ -194,7 +172,7 @@ TEST_CASE("data sets survive a save and load", "[dataset][file]")
         data.save(file.path());
         const auto loaded = meltune::Dataset::load(file.path());
 
-        requireSamePositions(data, loaded);
+        test::requireSamePositions(data, loaded);
         CHECK(loaded.layout.complexity.eg.enabled);
         CHECK(std::isinf(loaded.layout.complexity.eg.high));
         CHECK(loaded.layout.complexity.mg.enabled);
@@ -353,7 +331,7 @@ TEST_CASE("shuffling keeps every position and is reproducible", "[dataset]")
     c.shuffle(2);
 
     CHECK(fingerprints(a) == fingerprints(original));
-    requireSamePositions(a, b);
+    test::requireSamePositions(a, b);
     CHECK(a.staticEval != c.staticEval);
     CHECK(a.staticEval != original.staticEval);
 
