@@ -75,6 +75,12 @@ TEST_CASE("every option sets its value", "[options]")
     CHECK(c.autoStop.maxEpochs == 50);
 }
 
+TEST_CASE("--freeze can be repeated", "[options]")
+{
+    const auto o = parse({ "--freeze", "pawnSquareRuleBonus.mg", "--freeze", "psqtKings" });
+    CHECK(o.config.freeze == std::vector<std::string> { "pawnSquareRuleBonus.mg", "psqtKings" });
+}
+
 TEST_CASE("--epochs auto", "[options]")
 {
     const auto o = parse({ "--epochs", "auto" });

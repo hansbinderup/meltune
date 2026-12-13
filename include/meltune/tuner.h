@@ -27,6 +27,8 @@
 #include "meltune/model.h"
 #include "meltune/optimizer.h"
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <format>
@@ -34,6 +36,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace meltune {
 
@@ -70,6 +74,9 @@ struct Config {
 
     size_t patience = 0; /* stop when the validation loss hasn't improved for this many epochs (0 = never) */
     AutoStopConfig autoStop {};
+
+    /* values that keep the engine's current value: "table", "table.mg", "table[3]", "table[3].eg" */
+    std::vector<std::string> freeze {};
     size_t checkpointInterval = 10; /* epochs between checkpoints (stats + onCheckpoint) */
 };
 
@@ -142,6 +149,61 @@ public:
     virtual void onMessage(const std::string&) { }
 };
 
+/* the parameter indices (0..2P) that the freeze patterns select - throws on unknown tables */
+inline std::vector<size_t> frozenIndices(const Layout& layout, const std::vector<std::string>& patterns)
+{
+    const size_t P = layout.parameters();
+    std::vector<size_t> out;
+
+    for (const auto& pattern : patterns) {
+        std::string_view rest = pattern;
+        bool mg = true;
+        bool eg = true;
+        if (rest.ends_with(".mg")) {
+            eg = false;
+            rest.remove_suffix(3);
+        } else if (rest.ends_with(".eg")) {
+            mg = false;
+            rest.remove_suffix(3);
+        }
+
+        std::optional<uint32_t> entry;
+        if (const auto open = rest.find('['); open != std::string_view::npos && rest.ends_with(']')) {
+            const auto number = rest.substr(open + 1, rest.size() - open - 2);
+            uint32_t value = 0;
+            const auto [ptr, ec] = std::from_chars(number.data(), number.data() + number.size(), value);
+            if (ec != std::errc() || ptr != number.data() + number.size()) {
+                throw std::invalid_argument("meltune: bad index in --freeze " + pattern);
+            }
+            entry = value;
+            rest = rest.substr(0, open);
+        }
+
+        const auto table = std::find_if(layout.tables.begin(), layout.tables.end(), [&](const Table& t) { return t.name == rest; });
+        if (table == layout.tables.end()) {
+            throw std::invalid_argument("meltune: --freeze " + pattern + ": no table named " + std::string(rest));
+        }
+        if (entry && *entry >= table->size) {
+            throw std::invalid_argument("meltune: --freeze " + pattern + ": the table has " + std::to_string(table->size) + " entries");
+        }
+
+        const uint32_t first = entry.value_or(0);
+        const uint32_t last = entry ? first + 1 : table->size;
+        for (uint32_t k = first; k < last; k++) {
+            if (mg) {
+                out.push_back(table->offset + k);
+            }
+            if (eg) {
+                out.push_back(P + table->offset + k);
+            }
+        }
+    }
+
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 class Tuner {
 public:
     Tuner(Dataset data, Config config)
@@ -205,6 +267,14 @@ public:
                 params[P + c.index] = m_train.layout.current[P + c.index];
             }
         }
+        const auto frozen = frozenIndices(m_train.layout, m_config.freeze);
+        for (const size_t i : frozen) {
+            params[i] = m_train.layout.current[i];
+        }
+        if (!frozen.empty()) {
+            observer.onMessage(std::format("{} values are frozen at the engine's current values", frozen.size()));
+        }
+
         Parameters gradient(2 * P, 0.0);
         Parameters previous(2 * P, 0.0);
         Optimizer optimizer(m_config.optimizer, 2 * P);
@@ -259,7 +329,13 @@ public:
 
                 runningLoss += computer.compute(m_train, trainTargets, first, last, params, K, m_config.loss, gradient);
                 seen += last - first;
+                for (const size_t i : frozen) {
+                    gradient[i] = 0.0;
+                }
                 optimizer.step(params, gradient, learningRate);
+                for (const size_t i : frozen) {
+                    params[i] = m_train.layout.current[i]; /* also undoes adamw's weight decay */
+                }
 
                 const auto now = steady_clock::now();
                 if (now - lastBatchReport > milliseconds(100)) {

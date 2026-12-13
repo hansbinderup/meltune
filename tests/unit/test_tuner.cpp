@@ -353,3 +353,38 @@ TEST_CASE("auto stop decides the number of epochs", "[tuner][autostop]")
         CHECK_THROWS_AS(tune(data, config), std::invalid_argument);
     }
 }
+
+TEST_CASE("freeze patterns select parameters", "[tuner][freeze]")
+{
+    constexpr auto infos = MELTUNE_TERM_INFOS(TEST_LINEAR_TERMS); /* material[4] at 0, bonus[8] at 4, P = 12 */
+    const auto layout = meltune::Layout::fromInfos(infos);
+
+    CHECK(meltune::frozenIndices(layout, { "material" }) == std::vector<size_t> { 0, 1, 2, 3, 12, 13, 14, 15 });
+    CHECK(meltune::frozenIndices(layout, { "material.mg" }) == std::vector<size_t> { 0, 1, 2, 3 });
+    CHECK(meltune::frozenIndices(layout, { "bonus[2]" }) == std::vector<size_t> { 6, 18 });
+    CHECK(meltune::frozenIndices(layout, { "bonus[7].eg" }) == std::vector<size_t> { 23 });
+    CHECK(meltune::frozenIndices(layout, { "bonus[7].eg", "bonus[7]" }) == std::vector<size_t> { 11, 23 });
+
+    CHECK_THROWS_AS(meltune::frozenIndices(layout, { "mobility" }), std::invalid_argument);
+    CHECK_THROWS_AS(meltune::frozenIndices(layout, { "bonus[8]" }), std::invalid_argument);
+    CHECK_THROWS_AS(meltune::frozenIndices(layout, { "bonus[x]" }), std::invalid_argument);
+}
+
+TEST_CASE("frozen values keep the engine's current values", "[tuner][freeze]")
+{
+    auto [data, hidden] = test::linearDataset(20000);
+    const size_t P = data.parameters();
+    data.layout.current[5] = 33.0; /* bonus[1] mg, away from the hidden value */
+
+    auto config = test::fastConfig(5);
+    config.freeze = { "bonus[1].mg", "material.eg" };
+    config.optimizer.type = meltune::OptimizerType::AdamW;
+    config.optimizer.weightDecay = 0.01;
+
+    const auto result = tune(data, config);
+    CHECK(result.params[5] == 33.0);
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(result.params[P + i] == hidden[P + i]);
+    }
+    CHECK(result.params[6] != 0.0); /* the rest is tuned */
+}

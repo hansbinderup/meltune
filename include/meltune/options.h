@@ -49,6 +49,8 @@ inline constexpr std::string_view s_optionsHelp = R"(tuning options:
   --lambda X            target = lambda * result + (1 - lambda) * score (default 1.0, needs scores)
   --init NAME           zero | current (default zero)
   --validation X        fraction kept for validation (default 0.1)
+  --freeze NAME         keep values at the engine's current ones: table, table.mg, table[3], table[3].eg
+                        (repeatable)
   --patience N          stop after N epochs without validation improvement (default 0 = off)
   --checkpoint N        epochs between checkpoints / results (default 10)
   --positions N         max positions to load
@@ -139,6 +141,8 @@ inline std::vector<std::string> parseOptions(const std::vector<std::string>& arg
             c.lambda = detail::parseNumber<double>(flag, value);
         else if (flag == "--validation")
             c.validationFraction = detail::parseNumber<double>(flag, value);
+        else if (flag == "--freeze")
+            c.freeze.emplace_back(value);
         else if (flag == "--patience")
             c.patience = detail::parseNumber<size_t>(flag, value);
         else if (flag == "--checkpoint")

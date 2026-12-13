@@ -301,6 +301,10 @@ CI runs everything on every pull request and push to main: meson with gcc and cl
 --plain               plain output instead of the live dashboard
 ```
 
+### Freezing values
+
+`--freeze` keeps values at the engine's current ones while everything else is tuned: a whole table (`--freeze psqtKings`), one phase (`--freeze pawnSquareRuleBonus.mg`), one entry (`--freeze kingZone[3]`) or one entry in one phase (`--freeze kingZone[3].eg`). It can be repeated. Use it for values the data can't determine, such as the mg value of a term that only applies when the mg factor is close to 0: Adam scales every step to the same size, so a tiny gradient that always points the same way can push such a value very far.
+
 ### Letting the tuner decide when to stop
 
 With `--epochs auto` there's no epoch count to pick. After every epoch the tuner compares the loss of each validation position with the last parameters that made progress. It's a paired test: the mean loss difference divided by its standard error gives a z score. Pairing cancels out how hard the individual positions are, so even small improvements show up.
