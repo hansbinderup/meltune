@@ -11,6 +11,17 @@
  *   E = mgFactor * sum(w * mg[i]) + egFactor * sum(w * eg[i]) + offset          (linear terms)
  *     + sum over group instances: sign * (mgFactor * f_mg(x_mg) + egFactor * f_eg(x_eg))
  *
+ * or, written per phase (s = the mg or eg score before the phase factors):
+ *
+ *   s = sum(w * value) + sum over group instances: sign * f(x)
+ *   s += sign(s) * clamp(c, -|s|, high)          (complexity, only if enabled for the phase)
+ *   E = mgFactor * s_mg + egFactor * s_eg + offset
+ *
+ * complexity (also known as initiative / winnable) moves a score towards or away from a draw:
+ * c = sum(w * value) over the complexity coefficients of the position, and the adjustment can at
+ * most bring the score to 0, never change its sign. eg. Ethereal style: eg only, high = infinity.
+ * Stockfish 11 style mg: high = 0 (the mg score can only shrink).
+ *
  * a group is a non linear term: its inputs are summed (x = sum(w * value)) and the sum is
  * transformed, eg. king safety: x is the king danger and f_mg(x) = -max(x, 0)^2 / 720. a position
  * has one instance of a group for each place it's applied (eg. once per king, with sign +1 for
@@ -26,6 +37,7 @@
  *     f64[2*P]  current values, mg[0..P) then eg[0..P)     (P = sum of all table sizes)
  *     u32       number of groups
  *     per group: u16 name length, name bytes, then for mg and eg: f64 scale, i32 power, f64 divisor, f64 low, f64 high
+ *     complexity: for mg and eg: u8 enabled, f64 high
  *   then until end of file, per position:
  *     f32       result            (0.0 loss, 0.5 draw, 1.0 win - white's point of view)
  *     f32       score             (search score in engine units, white's pov - NaN when unknown)
@@ -36,6 +48,7 @@
  *     u16       number of coefficients, then per coefficient: u16 parameter index, i16 weight
  *     u8        number of group instances, then per instance:
  *               u16 group, i8 sign, u16 number of coefficients, coefficients as above
+ *     u16       number of complexity coefficients, coefficients as above
  *
  * files with the magic "MELTUNE1" (no groups) are read as well.
  */
@@ -54,6 +67,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace meltune {
@@ -103,6 +117,48 @@ struct Group {
     Transform eg;
 };
 
+/* complexity of one phase: s += sign(s) * clamp(c, -|s|, high) */
+struct ComplexityPhase {
+    bool enabled = false;
+    double high = std::numeric_limits<double>::infinity();
+
+    /* the adjusted score */
+    double operator()(double s, double c) const
+    {
+        if (!enabled) {
+            return s;
+        }
+        const double sign = (s > 0.0) - (s < 0.0);
+        return s + sign * std::min(std::max(c, -std::abs(s)), high);
+    }
+
+    /* d(adjusted score)/ds and d(adjusted score)/dc */
+    std::pair<double, double> derivatives(double s, double c) const
+    {
+        if (!enabled) {
+            return { 1.0, 0.0 };
+        }
+        /* strictly below: at s = 0 and c = 0 (eg. everything starts from 0) the score must still be able to move */
+        if (c < -std::abs(s)) {
+            return { 0.0, 0.0 }; /* clamped to 0 */
+        }
+        if (c >= high) {
+            return { 1.0, 0.0 };
+        }
+        return { 1.0, static_cast<double>((s > 0.0) - (s < 0.0)) };
+    }
+};
+
+struct Complexity {
+    ComplexityPhase mg;
+    ComplexityPhase eg;
+
+    bool enabled() const
+    {
+        return mg.enabled || eg.enabled;
+    }
+};
+
 /* everything about a position except its coefficients */
 struct PositionInfo {
     float result;
@@ -125,6 +181,7 @@ struct Layout {
     std::vector<Table> tables;
     std::vector<double> current; /* 2 * parameters: mg values followed by eg values */
     std::vector<Group> groups;
+    Complexity complexity;
 
     size_t parameters() const
     {
@@ -314,6 +371,11 @@ inline void writeHeader(std::FILE* f, const Layout& layout)
         writeTransform(f, group.mg);
         writeTransform(f, group.eg);
     }
+
+    for (const auto* phase : { &layout.complexity.mg, &layout.complexity.eg }) {
+        writeValue<uint8_t>(f, phase->enabled ? 1 : 0);
+        writeValue<double>(f, phase->high);
+    }
 }
 
 inline void writeInfo(std::FILE* f, const PositionInfo& info)
@@ -337,9 +399,10 @@ public:
         detail::writeHeader(m_file.get(), layout);
     }
 
-    void add(const PositionInfo& info, std::span<const int16_t> trace, std::span<const GroupTrace> groups = {})
+    void add(const PositionInfo& info, std::span<const int16_t> trace, std::span<const GroupTrace> groups = {},
+        std::span<const int16_t> complexity = {})
     {
-        if (trace.size() != m_parameters) {
+        if (trace.size() != m_parameters || (!complexity.empty() && complexity.size() != m_parameters)) {
             throw std::runtime_error("meltune: trace size does not match the layout");
         }
 
@@ -358,6 +421,10 @@ public:
             detail::writeCoefficients(m_file.get(), m_buffer);
         }
 
+        m_buffer.clear();
+        detail::sparsify(complexity, m_buffer);
+        detail::writeCoefficients(m_file.get(), m_buffer);
+
         m_count++;
     }
 
@@ -375,7 +442,8 @@ private:
 
 /*
  * all positions in memory, struct of arrays + CSR coefficients
- * position i owns coefficients [begin[i], begin[i + 1]) and group instances [instanceBegin[i], instanceBegin[i + 1])
+ * position i owns coefficients [begin[i], begin[i + 1]), group instances [instanceBegin[i], instanceBegin[i + 1])
+ * and complexity coefficients [complexityBegin[i], complexityBegin[i + 1])
  */
 class Dataset {
 public:
@@ -393,6 +461,9 @@ public:
     std::vector<uint64_t> instanceBegin { 0 };
     std::vector<GroupInstance> instances;
     std::vector<Coefficient> groupCoefficients;
+
+    std::vector<uint64_t> complexityBegin { 0 };
+    std::vector<Coefficient> complexityCoefficients;
 
     Dataset() = default;
     explicit Dataset(Layout l)
@@ -425,6 +496,16 @@ public:
         return { coefficients.data() + begin[i], coefficients.data() + begin[i + 1] };
     }
 
+    bool hasComplexity() const
+    {
+        return layout.complexity.enabled();
+    }
+
+    std::span<const Coefficient> complexityOf(size_t i) const
+    {
+        return { complexityCoefficients.data() + complexityBegin[i], complexityCoefficients.data() + complexityBegin[i + 1] };
+    }
+
     std::span<const GroupInstance> instancesOf(size_t i) const
     {
         return { instances.data() + instanceBegin[i], instances.data() + instanceBegin[i + 1] };
@@ -443,13 +524,15 @@ public:
 
         begin.reserve(positions + 1);
         instanceBegin.reserve(positions + 1);
+        complexityBegin.reserve(positions + 1);
         coefficients.reserve(positions * coefficientsPerPosition);
     }
 
     /* adds a position from dense traces (see flatTrace) */
-    void add(const PositionInfo& info, std::span<const int16_t> trace, std::span<const GroupTrace> groups = {})
+    void add(const PositionInfo& info, std::span<const int16_t> trace, std::span<const GroupTrace> groups = {},
+        std::span<const int16_t> complexity = {})
     {
-        if (trace.size() != parameters()) {
+        if (trace.size() != parameters() || (!complexity.empty() && complexity.size() != parameters())) {
             throw std::runtime_error("meltune: trace size does not match the layout");
         }
 
@@ -459,6 +542,7 @@ public:
             detail::sparsify(g.trace, groupCoefficients);
             instances.push_back({ g.group, g.sign, first, groupCoefficients.size() });
         }
+        detail::sparsify(complexity, complexityCoefficients);
 
         pushInfo(info);
     }
@@ -475,6 +559,9 @@ public:
             groupCoefficients.insert(groupCoefficients.end(), groupCoeffs.begin(), groupCoeffs.end());
             instances.push_back({ instance.group, instance.sign, first, groupCoefficients.size() });
         }
+
+        const auto complexityCoeffs = other.complexityOf(i);
+        complexityCoefficients.insert(complexityCoefficients.end(), complexityCoeffs.begin(), complexityCoeffs.end());
 
         pushInfo(other.info(i));
     }
@@ -495,6 +582,7 @@ public:
                 detail::writeValue<int8_t>(f.get(), instance.sign);
                 detail::writeCoefficients(f.get(), coefficientsOf(instance));
             }
+            detail::writeCoefficients(f.get(), complexityOf(i));
         }
     }
 
@@ -548,6 +636,11 @@ public:
                 group.eg = detail::readTransform(ptr, end);
                 layout.groups.push_back(std::move(group));
             }
+
+            for (auto* phase : { &layout.complexity.mg, &layout.complexity.eg }) {
+                phase->enabled = detail::readValue<uint8_t>(ptr, end) != 0;
+                phase->high = detail::readValue<double>(ptr, end);
+            }
         }
 
         Dataset data(std::move(layout));
@@ -579,6 +672,8 @@ public:
                     detail::readCoefficients(ptr, end, data.groupCoefficients);
                     data.instances.push_back({ group, sign, first, data.groupCoefficients.size() });
                 }
+
+                detail::readCoefficients(ptr, end, data.complexityCoefficients);
             }
 
             data.pushInfo(info);
@@ -639,6 +734,7 @@ private:
         staticEval.push_back(info.staticEval);
         begin.push_back(coefficients.size());
         instanceBegin.push_back(instances.size());
+        complexityBegin.push_back(complexityCoefficients.size());
     }
 };
 

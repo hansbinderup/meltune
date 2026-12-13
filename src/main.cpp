@@ -60,6 +60,16 @@ int info(const std::string& path, const meltune::Options& options)
             std::printf("  %-20s mg: %s\n  %-20s eg: %s\n", group.name.c_str(), describe(group.mg).c_str(), "", describe(group.eg).c_str());
         }
     }
+    if (data.hasComplexity()) {
+        const auto describe = [](const char* phase, const meltune::ComplexityPhase& c) {
+            if (c.enabled) {
+                std::printf("  %s: s += sign(s) * clamp(c, -|s|, %g)\n", phase, c.high);
+            }
+        };
+        std::printf("complexity:    %.1f coefficients per position\n", static_cast<double>(data.complexityCoefficients.size()) / n);
+        describe("mg", data.layout.complexity.mg);
+        describe("eg", data.layout.complexity.eg);
+    }
     std::printf("trace check:   avg deviation %.3f | max %.3f (position %zu)\n", check.averageDeviation, check.maxDeviation, check.worstPosition);
 
     for (const auto loss : { meltune::Loss::Mse, meltune::Loss::Bce }) {

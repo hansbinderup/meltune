@@ -8,7 +8,7 @@ A Texel style tuner for hand crafted chess evaluations that any engine can plug 
 * **Engine agnostic.** The engine writes its traces to a `.mlt` file once. The `meltune` binary tunes that file, with no engine code involved. Engines in other languages only need to write the (simple) file format below.
 * **Fast.** Positions are stored as sparse coefficients in one contiguous array and tuned with mini-batches on all cores.
 * **Modern optimisation.** Adam, AdamW or NAdam, step or cosine learning rate schedules with warmup, MSE or cross entropy loss, a fitted K, blending of game results with search scores, a validation set with early stopping, and the best validation parameters are kept.
-* **Non linear terms.** Terms whose sum goes through a curve, like a king danger score that is squared, are tuned through the curve with exact gradients (see [Non linear terms](#non-linear-terms-king-safety)).
+* **Non linear terms.** Terms whose sum goes through a curve, like a king danger score that is squared, and complexity (initiative) terms that scale the score towards a draw, are tuned with exact gradients (see [Non linear terms](#non-linear-terms-king-safety) and [Complexity](#complexity-initiative)).
 * **SPSA for search parameters.** `meltune spsa` tunes the parameters you can only measure by playing games (search margins, reductions, time management), with fastchess playing the games. It reads the OpenBench SPSA input format, and its default method reached the same strength as OpenBench style SPSA with about a third of the games in our simulations. Chess960 is supported.
 * **Numbers for the humans.** A live dashboard while tuning, plus per term standard errors, coverage and a per table report: which terms the data actually determines, which are noise, and how far the tune moved from the engine's current values.
 
@@ -104,6 +104,27 @@ writer.add(info, meltune::flatTrace(g_trace), groups);
 ```
 
 A quadratic term has no gradient at 0, so with `--init zero` the group inputs still start from the engine's current values (the linear terms start from 0 as usual). `meltune info` prints the groups and the trace check covers them, so a wrong transform shows up as a deviation before you tune.
+
+### Complexity (initiative)
+
+A complexity term (also called initiative or winnable) moves the mg or eg score towards or away from a draw, depending on how hard the position is to convert: the number of pawns, pawns on both flanks, pure pawn endings and so on. The adjustment depends on the score itself, so it needs its own model:
+
+```
+s = the full mg or eg score (linear terms + groups), before the phase factors
+c = Σ w·value                  (the complexity inputs of the position)
+s += sign(s) · clamp(c, -|s|, high)
+```
+
+The adjustment can bring the score to 0 but never flips its sign. Enable it per phase in the layout and pass the complexity trace as the last argument:
+
+```cpp
+layout.complexity.eg.enabled = true;          // Ethereal style: eg only, high = infinity
+// layout.complexity.mg = { true, 0.0 };      // Stockfish 11 style mg: the score can only shrink
+
+writer.add(info, meltune::flatTrace(g_trace), groups, meltune::flatTrace(g_complexityTrace));
+```
+
+The complexity inputs are terms from the same term list. A phase only uses its own values (with only eg enabled, the mg values of the complexity terms are unused). Put nothing in `offset` that belongs to the score the complexity sees. The complexity terms can start from 0.
 
 ### 4. Check and tune
 
@@ -287,6 +308,7 @@ header:
   u32       number of groups
   per group: u16 name length, name bytes, then for mg and eg:
              f64 scale, i32 power, f64 divisor, f64 low, f64 high
+  complexity: for mg and eg: u8 enabled, f64 high
 
 position:
   f32       result        (1.0 / 0.5 / 0.0, white's pov)
@@ -299,9 +321,10 @@ position:
   n x { u16 parameter index, i16 weight }
   u8        number of group instances
   per instance: u16 group, i8 sign, u16 n, n x { u16 parameter index, i16 weight }
+  u16       n complexity coefficients, n x { u16 parameter index, i16 weight }
 ```
 
-Files with the older `MELTUNE1` magic (no groups section, no group instances) still load.
+Files with the older `MELTUNE1` magic (no groups, no complexity) still load.
 
 ## Library
 

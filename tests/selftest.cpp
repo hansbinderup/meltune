@@ -3,6 +3,7 @@
 #include "meltune/meltune.h"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <random>
@@ -19,6 +20,15 @@ MELTUNE_DECLARE_TRACE(SelftestTrace, SELFTEST_TERMS)
     X(danger, 6)
 
 MELTUNE_DECLARE_TRACE(SafetyTrace, SAFETY_TERMS)
+
+/* complexity test: material is linear, the complexity terms adjust the eg score (Ethereal style) */
+#define COMPLEXITY_TERMS(X) \
+    X(material, 4)          \
+    X(complexityPawns, 1)   \
+    X(complexityFlanks, 1)  \
+    X(complexityOffset, 1)
+
+MELTUNE_DECLARE_TRACE(ComplexityTrace, COMPLEXITY_TERMS)
 
 namespace {
 
@@ -183,6 +193,126 @@ void groupTest()
     check(withinErrorBars >= 2 * P - 2, "standard errors of group inputs are realistic");
 }
 
+/*
+ * eg += sign(eg) * max(c, -|eg|) with c = pawns * a + flanks * b + offset (eg values only, like Meltdown)
+ * the complexity terms start from 0 and must be found, including positions where c clamps the eg to 0
+ */
+void complexityTest()
+{
+    constexpr auto infos = MELTUNE_TERM_INFOS(COMPLEXITY_TERMS);
+    auto layout = meltune::Layout::fromInfos(infos);
+    const size_t P = layout.parameters();
+    layout.complexity.eg.enabled = true;
+
+    std::vector<double> hidden(2 * P, 0.0);
+    std::mt19937_64 rng { 11 };
+    std::uniform_real_distribution<double> material(-150.0, 150.0);
+    for (size_t i = 0; i < 4; i++) {
+        hidden[i] = material(rng);
+        hidden[P + i] = material(rng);
+    }
+    hidden[P + 4] = 9.0; /* per pawn */
+    hidden[P + 5] = 45.0; /* pawns on both flanks */
+    hidden[P + 6] = -120.0; /* offset */
+    layout.current = hidden;
+
+    meltune::Dataset data(layout);
+    std::uniform_int_distribution<int> count(-2, 2);
+    std::uniform_int_distribution<int> pawns(0, 16);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    size_t clamped = 0;
+
+    for (int n = 0; n < 200000; n++) {
+        ComplexityTrace linear {};
+        for (auto& t : linear.material) {
+            t = static_cast<int16_t>(count(rng) * (unit(rng) < 0.5));
+        }
+
+        ComplexityTrace complexity {};
+        complexity.complexityPawns[0] = static_cast<int16_t>(pawns(rng));
+        complexity.complexityFlanks[0] = unit(rng) < 0.5;
+        complexity.complexityOffset[0] = 1;
+
+        const auto flat = meltune::flatTrace(linear);
+        const auto complexityFlat = meltune::flatTrace(complexity);
+
+        const double phase = unit(rng);
+        double mg = 0.0, eg = 0.0, c = 0.0;
+        for (size_t i = 0; i < P; i++) {
+            mg += flat[i] * hidden[i];
+            eg += flat[i] * hidden[P + i];
+            c += complexityFlat[i] * hidden[P + i];
+        }
+        clamped += c <= -std::abs(eg);
+        eg = layout.complexity.eg(eg, c);
+
+        const double E = phase * mg + (1.0 - phase) * eg;
+        const float result = unit(rng) < meltune::sigmoid(1.0, E) ? 1.0f : 0.0f;
+        data.add({ .result = result, .mgFactor = static_cast<float>(phase), .egFactor = static_cast<float>(1.0 - phase), .staticEval = static_cast<float>(E) },
+            flat, {}, complexityFlat);
+    }
+    std::printf("       complexity clamps the eg score to 0 in %.1f%% of the positions\n", 100.0 * clamped / data.size());
+
+    const auto path = (std::filesystem::temp_directory_path() / "meltune-selftest-complexity.mlt").string();
+    data.save(path);
+    auto loaded = meltune::Dataset::load(path);
+    std::filesystem::remove(path);
+    check(loaded.size() == data.size() && loaded.complexityCoefficients.size() == data.complexityCoefficients.size()
+            && loaded.layout.complexity.eg.enabled && !loaded.layout.complexity.mg.enabled,
+        "complexity file round trip");
+
+    const auto traceCheck = meltune::checkTraces(loaded);
+    check(traceCheck.maxDeviation < 0.01, "complexity evaluation reproduces the static evaluation");
+
+    {
+        const auto& params = loaded.layout.current;
+        bool ok = true;
+        for (size_t i = 0; i < 200; i++) {
+            meltune::Parameters analytic(2 * P, 0.0);
+            meltune::forEachDerivative(loaded, i, params, [&](uint16_t index, double dmg, double deg) {
+                analytic[index] += dmg;
+                analytic[P + index] += deg;
+            });
+            for (size_t j = 0; j < 2 * P; j++) {
+                auto plus = params;
+                auto minus = params;
+                plus[j] += 1e-4;
+                minus[j] -= 1e-4;
+                const double numeric = (meltune::evaluate(loaded, i, plus) - meltune::evaluate(loaded, i, minus)) / 2e-4;
+                ok &= std::abs(numeric - analytic[j]) < 1e-3 * std::max(1.0, std::abs(numeric));
+            }
+        }
+        check(ok, "complexity derivatives match numerical derivatives");
+    }
+
+    meltune::Config config;
+    config.epochs = 30;
+    config.batchSize = 4096;
+    config.K = 1.0;
+    config.loss = meltune::Loss::Bce;
+    config.optimizer.biasCorrection = true;
+    config.schedule = { .type = meltune::ScheduleType::Cosine, .learningRate = 2.0 };
+    config.checkpointInterval = 0;
+
+    meltune::Observer silent;
+    meltune::Tuner tuner(loaded, config);
+    const auto result = tuner.run(silent);
+
+    const auto targets = meltune::computeTargets(loaded, 1.0, 1.0);
+    const double tunedLoss = meltune::averageLoss(loaded, targets, result.params, 1.0, meltune::Loss::Bce);
+    const double hiddenLoss = meltune::averageLoss(loaded, targets, hidden, 1.0, meltune::Loss::Bce);
+    size_t withinErrorBars = 0;
+    for (size_t i = P + 4; i < 2 * P; i++) {
+        const double error = std::abs(result.params[i] - hidden[i]);
+        withinErrorBars += std::isfinite(result.statistics.standardError[i]) && error < 4.0 * result.statistics.standardError[i];
+        std::printf("       %-18s eg %8.2f (hidden %8.2f, se %5.2f)\n", layout.parameterName(i - P).c_str(), result.params[i], hidden[i],
+            result.statistics.standardError[i]);
+    }
+    std::printf("       loss: tuned %.6f, hidden values %.6f\n", tunedLoss, hiddenLoss);
+    check(tunedLoss <= hiddenLoss + 1e-5, "tuning reaches the optimum of the complexity model");
+    check(withinErrorBars == 3, "tuning recovers the hidden complexity terms");
+}
+
 }
 
 int main()
@@ -281,6 +411,7 @@ int main()
     }
 
     groupTest();
+    complexityTest();
 
     return failures == 0 ? 0 : 1;
 }

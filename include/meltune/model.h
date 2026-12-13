@@ -54,8 +54,8 @@ inline std::pair<double, double> groupInputs(const Dataset& data, const GroupIns
     return { mg, eg };
 }
 
-/* the evaluation the tuner models: linear terms + non linear groups (see dataset.h) */
-inline double evaluate(const Dataset& data, size_t i, const Parameters& params)
+/* the mg and eg scores of position i before complexity and the phase factors: linear terms + groups */
+inline std::pair<double, double> phaseScores(const Dataset& data, size_t i, const Parameters& params)
 {
     const size_t P = data.parameters();
     double mg = 0.0;
@@ -73,10 +73,37 @@ inline double evaluate(const Dataset& data, size_t i, const Parameters& params)
         eg += instance.sign * group.eg(xeg);
     }
 
+    return { mg, eg };
+}
+
+/* the complexity sums of position i: c_mg and c_eg */
+inline std::pair<double, double> complexityInputs(const Dataset& data, size_t i, const Parameters& params)
+{
+    const size_t P = data.parameters();
+    double mg = 0.0;
+    double eg = 0.0;
+    for (const auto& c : data.complexityOf(i)) {
+        mg += c.weight * params[c.index];
+        eg += c.weight * params[P + c.index];
+    }
+    return { mg, eg };
+}
+
+/* the evaluation the tuner models: linear terms + non linear groups + complexity (see dataset.h) */
+inline double evaluate(const Dataset& data, size_t i, const Parameters& params)
+{
+    auto [mg, eg] = phaseScores(data, i, params);
+
+    if (data.hasComplexity()) {
+        const auto [cmg, ceg] = complexityInputs(data, i, params);
+        mg = data.layout.complexity.mg(mg, cmg);
+        eg = data.layout.complexity.eg(eg, ceg);
+    }
+
     return mg * data.mgFactor[i] + eg * data.egFactor[i] + data.offset[i];
 }
 
-/* kept for engines that use the old name - the evaluation is only linear when there are no groups */
+/* kept for engines that use the old name - the evaluation is only linear without groups and complexity */
 inline double linearEvaluation(const Dataset& data, size_t i, const Parameters& params)
 {
     return evaluate(data, i, params);
@@ -90,8 +117,25 @@ inline double linearEvaluation(const Dataset& data, size_t i, const Parameters& 
 template<typename Fn>
 inline void forEachDerivative(const Dataset& data, size_t i, const Parameters& params, Fn&& fn)
 {
-    const double mgFactor = data.mgFactor[i];
-    const double egFactor = data.egFactor[i];
+    double mgFactor = data.mgFactor[i];
+    double egFactor = data.egFactor[i];
+
+    if (data.hasComplexity()) {
+        const auto [smg, seg] = phaseScores(data, i, params);
+        const auto [cmg, ceg] = complexityInputs(data, i, params);
+        const auto [dsMg, dcMg] = data.layout.complexity.mg.derivatives(smg, cmg);
+        const auto [dsEg, dcEg] = data.layout.complexity.eg.derivatives(seg, ceg);
+
+        if (dcMg != 0.0 || dcEg != 0.0) {
+            for (const auto& c : data.complexityOf(i)) {
+                fn(c.index, mgFactor * dcMg * c.weight, egFactor * dcEg * c.weight);
+            }
+        }
+
+        /* the rest of the score goes through the complexity: d(adjusted)/ds */
+        mgFactor *= dsMg;
+        egFactor *= dsEg;
+    }
 
     for (const auto& c : data.coefficientsOf(i)) {
         fn(c.index, mgFactor * c.weight, egFactor * c.weight);
@@ -256,7 +300,7 @@ private:
             const double dE = lossDerivative(loss, K, targets[i], S);
             total += lossOf(loss, targets[i], S);
 
-            if (!data.hasGroups()) {
+            if (!data.hasGroups() && !data.hasComplexity()) {
                 /* fast path - the plain linear model */
                 const double mgBase = dE * data.mgFactor[i];
                 const double egBase = dE * data.egFactor[i];
@@ -294,6 +338,9 @@ inline std::vector<uint64_t> computeCoverage(const Dataset& data)
         coverage[c.index]++;
     }
     for (const auto& c : data.groupCoefficients) {
+        coverage[c.index]++;
+    }
+    for (const auto& c : data.complexityCoefficients) {
         coverage[c.index]++;
     }
 
