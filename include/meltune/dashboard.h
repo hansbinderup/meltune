@@ -377,9 +377,9 @@ private:
         std::vector<std::string> left;
         std::vector<std::string> right;
 
-        left.push_back(std::format("{}biggest moves last epoch{}", bold, reset));
+        left.push_back(std::format("{}biggest moves last epoch{}  {}moved  now{}", bold, reset, dim, reset));
         for (const auto& [delta, index] : m_movers) {
-            left.push_back(std::format("{:<32} {:>+8.2f} -> {:>8.2f}", parameterLabel(index), delta, m_previous[index]));
+            left.push_back(std::format("{:<32} {:>+8.2f}  {:>8.2f}", parameterLabel(index), delta, m_previous[index]));
         }
 
         if (m_checkpoint.has_value() && !m_checkpoint->statistics.standardError.empty()) {
