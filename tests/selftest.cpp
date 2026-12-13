@@ -410,6 +410,30 @@ int main()
         check(withinErrorBars >= 2 * P - 2, "standard errors are realistic");
     }
 
+    /* auto stop: decides the number of epochs itself and still recovers the values */
+    {
+        meltune::Config config;
+        config.autoStop.enabled = true;
+        config.batchSize = 4096;
+        config.K = 1.0;
+        config.loss = meltune::Loss::Bce;
+        config.optimizer.biasCorrection = true;
+        config.schedule.learningRate = 2.0;
+        config.checkpointInterval = 0;
+
+        meltune::Observer silent;
+        meltune::Tuner tuner(loaded, config);
+        const auto result = tuner.run(silent);
+
+        double maxError = 0.0;
+        for (size_t i = 0; i < 2 * P; i++) {
+            maxError = std::max(maxError, std::abs(result.params[i] - hidden[i]));
+        }
+        std::printf("       auto stop: best epoch %zu, max error %.2f, val loss %.6f\n", result.epoch, maxError, result.validationLoss);
+        check(result.epoch < config.autoStop.maxEpochs, "auto stop stops by itself");
+        check(maxError < 15.0, "auto stop recovers the hidden values");
+    }
+
     groupTest();
     complexityTest();
 

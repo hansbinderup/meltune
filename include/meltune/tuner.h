@@ -11,6 +11,17 @@
  *
  * the data is shuffled once (fixed seed), a part is split off for validation and the rest is
  * trained on with mini-batches. the parameters with the best validation loss are returned.
+ *
+ * with Config::autoStop the tuner decides when to stop instead of running a fixed number of epochs:
+ *
+ *   - each epoch, the loss of every validation position is compared with the last parameters that
+ *     made progress (a paired test: mean difference / its standard error = z)
+ *   - no progress (z > -threshold) for `patience` epochs: the learning rate is cut
+ *     by the schedule's drop rate. after `maxDrops` cuts without improvement the tune has converged.
+ *   - overfitting: the validation loss is significantly worse (z > overfitThreshold) than the best one while the training
+ *     loss is lower than at the best epoch, for `patience` epochs - the tune stops.
+ *
+ * either way the best validation parameters are returned.
  */
 
 #include "meltune/model.h"
@@ -18,11 +29,23 @@
 
 #include <chrono>
 #include <cstdio>
+#include <format>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace meltune {
+
+/* --epochs auto: the tuner decides when to stop (see the top of this file) */
+struct AutoStopConfig {
+    bool enabled = false;
+    double threshold = 1.0; /* z of the paired validation loss difference that counts as progress */
+    double overfitThreshold = 2.0; /* z by which the validation loss must be worse than the best to count as overfitting */
+    size_t patience = 5; /* epochs without progress before the lr is cut (and epochs of overfitting before stopping) */
+    size_t maxDrops = 3; /* lr cuts before the tune counts as converged */
+    size_t maxEpochs = 1000; /* hard limit */
+};
 
 enum class Init : uint8_t {
     Zero, /* start from scratch - avoids getting stuck around the engine's current values
@@ -46,6 +69,7 @@ struct Config {
     int threads = 0; /* 0 = all available */
 
     size_t patience = 0; /* stop when the validation loss hasn't improved for this many epochs (0 = never) */
+    AutoStopConfig autoStop {};
     size_t checkpointInterval = 10; /* epochs between checkpoints (stats + onCheckpoint) */
 };
 
@@ -66,7 +90,12 @@ struct EpochReport {
     double stepSize; /* average absolute parameter change during the epoch */
     double positionsPerSecond;
     std::chrono::duration<double> elapsed;
-    std::chrono::duration<double> eta;
+    std::chrono::duration<double> eta; /* 0 when unknown (auto stop) */
+
+    /* auto stop only */
+    double improvementZ = 0.0; /* paired z vs the last parameters that made progress - below -threshold is progress */
+    size_t epochsWithoutProgress = 0;
+    size_t learningRateDrops = 0;
 };
 
 struct BatchReport {
@@ -125,6 +154,12 @@ public:
     Result run(Observer& observer)
     {
         using namespace std::chrono;
+
+        const auto& autoStop = m_config.autoStop;
+        if (autoStop.enabled && m_config.validationFraction <= 0.0) {
+            throw std::invalid_argument("meltune: --epochs auto needs a validation set");
+        }
+        const size_t maxEpochs = autoStop.enabled ? autoStop.maxEpochs : m_config.epochs;
 
         const size_t P = m_train.parameters();
 
@@ -192,7 +227,21 @@ public:
         auto lastBatchReport = startTime;
         size_t epochsWithoutImprovement = 0;
 
-        for (size_t epoch = 1; epoch <= m_config.epochs; epoch++) {
+        /* auto stop state */
+        std::vector<double> currentLosses;
+        std::vector<double> anchorLosses; /* the last parameters that made progress */
+        std::vector<double> bestLosses;
+        if (autoStop.enabled) {
+            positionLosses(m_validation, validationTargets, params, K, m_config.loss, anchorLosses);
+            bestLosses = anchorLosses;
+        }
+        double learningRateFactor = 1.0;
+        size_t drops = 0;
+        size_t stale = 0;
+        size_t overfitting = 0;
+        std::string stopReason;
+
+        for (size_t epoch = 1; epoch <= maxEpochs; epoch++) {
             std::shuffle(batchStarts.begin(), batchStarts.end(), rng);
             previous = params;
 
@@ -204,8 +253,9 @@ public:
                 const size_t first = batchStarts[b];
                 const size_t last = std::min(first + batchSize, m_train.size());
 
-                learningRate = learningRateAt(m_config.schedule,
-                    static_cast<double>(epoch - 1) + static_cast<double>(b) / static_cast<double>(batchStarts.size()), m_config.epochs);
+                learningRate = learningRateFactor
+                    * learningRateAt(autoStop.enabled ? plateauSchedule() : m_config.schedule,
+                        static_cast<double>(epoch - 1) + static_cast<double>(b) / static_cast<double>(batchStarts.size()), maxEpochs);
 
                 runningLoss += computer.compute(m_train, trainTargets, first, last, params, K, m_config.loss, gradient);
                 seen += last - first;
@@ -220,9 +270,37 @@ public:
 
             const double trainLoss = runningLoss / static_cast<double>(seen);
             /* without a validation set the training loss decides which parameters are the best */
-            const double validationLoss = m_validation.size() > 0 ? averageLoss(m_validation, validationTargets, params, K, m_config.loss) : trainLoss;
+            double validationLoss = trainLoss;
+            if (autoStop.enabled) {
+                positionLosses(m_validation, validationTargets, params, K, m_config.loss, currentLosses);
+                validationLoss = 0.0;
+                for (const double l : currentLosses) {
+                    validationLoss += l;
+                }
+                validationLoss /= static_cast<double>(std::max<size_t>(currentLosses.size(), 1));
+            } else if (m_validation.size() > 0) {
+                validationLoss = averageLoss(m_validation, validationTargets, params, K, m_config.loss);
+            }
+
+            /* compared before best is updated: overfitting is measured against the previous best */
+            double improvementZ = 0.0;
+            if (autoStop.enabled) {
+                improvementZ = compareLosses(currentLosses, anchorLosses).z();
+                if (improvementZ < -autoStop.threshold) {
+                    anchorLosses = currentLosses;
+                    stale = 0;
+                } else {
+                    stale++;
+                }
+
+                const bool worseThanBest = compareLosses(currentLosses, bestLosses).z() > autoStop.overfitThreshold;
+                overfitting = worseThanBest && trainLoss < best.trainLoss ? overfitting + 1 : 0;
+            }
 
             if (validationLoss < best.validationLoss) {
+                if (autoStop.enabled) {
+                    bestLosses = currentLosses;
+                }
                 best.params = params;
                 best.epoch = epoch;
                 best.validationLoss = validationLoss;
@@ -253,12 +331,35 @@ public:
                                  .stepSize = stepSize / static_cast<double>(2 * P),
                                  .positionsPerSecond = positionsPerSecond,
                                  .elapsed = elapsed,
-                                 .eta = elapsed / static_cast<double>(epoch) * static_cast<double>(m_config.epochs - epoch),
+                                 .eta = autoStop.enabled ? duration<double>(0.0) : elapsed / static_cast<double>(epoch) * static_cast<double>(maxEpochs - epoch),
+                                 .improvementZ = improvementZ,
+                                 .epochsWithoutProgress = stale,
+                                 .learningRateDrops = drops,
                              },
                 params);
 
-            const bool stop = m_config.patience > 0 && epochsWithoutImprovement >= m_config.patience;
-            const bool last = epoch == m_config.epochs || stop;
+            if (m_config.patience > 0 && epochsWithoutImprovement >= m_config.patience) {
+                stopReason = "validation loss stopped improving - stopping early";
+            }
+
+            if (autoStop.enabled) {
+                if (overfitting >= autoStop.patience) {
+                    stopReason = std::format("overfitting: validation loss significantly worse than at epoch {} while the training loss keeps falling - stopping", best.epoch);
+                } else if (stale >= autoStop.patience) {
+                    if (drops < autoStop.maxDrops) {
+                        drops++;
+                        stale = 0;
+                        learningRateFactor *= m_config.schedule.dropRate;
+                        observer.onMessage(std::format("no progress for {} epochs - lr x{:.2f} ({}/{})",
+                            autoStop.patience, m_config.schedule.dropRate, drops, autoStop.maxDrops));
+                    } else {
+                        stopReason = std::format("converged: no progress after {} lr drops - stopping", drops);
+                    }
+                }
+            }
+
+            const bool stop = !stopReason.empty();
+            const bool last = epoch == maxEpochs || stop;
 
             if (last || (m_config.checkpointInterval > 0 && epoch % m_config.checkpointInterval == 0)) {
                 finalize(best, trainTargets, validationTargets);
@@ -266,7 +367,7 @@ public:
             }
 
             if (stop) {
-                observer.onMessage("validation loss stopped improving - stopping early");
+                observer.onMessage(stopReason);
                 break;
             }
         }
@@ -286,6 +387,13 @@ public:
     }
 
 private:
+    ScheduleConfig plateauSchedule() const
+    {
+        ScheduleConfig schedule = m_config.schedule;
+        schedule.type = ScheduleType::Plateau;
+        return schedule;
+    }
+
     void finalize(Result& result, std::span<const float> trainTargets, std::span<const float> validationTargets) const
     {
         result.trainLoss = averageLoss(m_train, trainTargets, result.params, result.K, m_config.loss);

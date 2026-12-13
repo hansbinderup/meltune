@@ -126,6 +126,7 @@ public:
         const auto& s = c.schedule;
         m_layout = &report.layout;
         m_epochs = c.epochs;
+        m_auto = c.autoStop;
         m_trainingPositions = report.trainingPositions;
         m_engineLoss = report.staticEvalLoss;
         m_status.clear();
@@ -141,6 +142,13 @@ public:
         case ScheduleType::Cosine:
             schedule = std::format("cosine to x{:.2f}", s.minFactor);
             break;
+        case ScheduleType::Plateau:
+            break;
+        }
+
+        if (m_auto.enabled) {
+            schedule = std::format("auto: x{:.2f} after {} epochs without |z| > {:.1f}, stop after {} drops",
+                s.dropRate, m_auto.patience, m_auto.threshold, m_auto.maxDrops);
         }
 
         if (s.warmupEpochs > 0) {
@@ -212,10 +220,18 @@ public:
         if (m_live) {
             redraw();
         } else {
-            std::printf("epoch %zu/%zu | lr %.4f | train %.8f | val %.8f | best %.8f (%zu) | step %.4f | %s pos/s | elapsed %s | eta %s\n",
-                report.epoch, m_epochs, report.learningRate, report.trainLoss, report.validationLoss, report.bestValidationLoss,
-                report.bestEpoch, report.stepSize, detail::formatCount(report.positionsPerSecond).c_str(),
-                detail::formatDuration(report.elapsed.count()).c_str(), detail::formatDuration(report.eta.count()).c_str());
+            if (m_auto.enabled) {
+                std::printf("epoch %zu/auto | lr %.4f | train %.8f | val %.8f | best %.8f (%zu) | z %+.1f | stale %zu/%zu | drops %zu/%zu | step %.4f | %s pos/s | elapsed %s\n",
+                    report.epoch, report.learningRate, report.trainLoss, report.validationLoss, report.bestValidationLoss,
+                    report.bestEpoch, report.improvementZ, report.epochsWithoutProgress, m_auto.patience, report.learningRateDrops,
+                    m_auto.maxDrops, report.stepSize, detail::formatCount(report.positionsPerSecond).c_str(),
+                    detail::formatDuration(report.elapsed.count()).c_str());
+            } else {
+                std::printf("epoch %zu/%zu | lr %.4f | train %.8f | val %.8f | best %.8f (%zu) | step %.4f | %s pos/s | elapsed %s | eta %s\n",
+                    report.epoch, m_epochs, report.learningRate, report.trainLoss, report.validationLoss, report.bestValidationLoss,
+                    report.bestEpoch, report.stepSize, detail::formatCount(report.positionsPerSecond).c_str(),
+                    detail::formatDuration(report.elapsed.count()).c_str(), detail::formatDuration(report.eta.count()).c_str());
+            }
             std::fflush(stdout);
         }
     }
@@ -362,7 +378,15 @@ private:
             ? (static_cast<double>(m_batch->epoch - 1) + static_cast<double>(m_batch->batch) / static_cast<double>(m_batch->batches)) / static_cast<double>(m_epochs)
             : static_cast<double>(epoch) / static_cast<double>(std::max<size_t>(m_epochs, 1));
 
-        lines.push_back(std::format("  epoch {:>4}/{:<4} {}{}{} {:>5.1f}%", epoch, m_epochs, green, detail::bar(epochFraction, 40), reset, epochFraction * 100.0));
+        if (m_auto.enabled) {
+            /* progress towards convergence: lr drops done + epochs without progress since the last one */
+            const double stale = m_hasEpoch ? static_cast<double>(m_epoch.epochsWithoutProgress) / static_cast<double>(std::max<size_t>(m_auto.patience, 1)) : 0.0;
+            const double drops = m_hasEpoch ? static_cast<double>(m_epoch.learningRateDrops) : 0.0;
+            const double fraction = std::min(1.0, (drops + stale) / static_cast<double>(m_auto.maxDrops + 1));
+            lines.push_back(std::format("  epoch {:>4}/auto {}{}{} {:>5.1f}% converged", epoch, green, detail::bar(fraction, 40), reset, fraction * 100.0));
+        } else {
+            lines.push_back(std::format("  epoch {:>4}/{:<4} {}{}{} {:>5.1f}%", epoch, m_epochs, green, detail::bar(epochFraction, 40), reset, epochFraction * 100.0));
+        }
 
         if (m_batch) {
             lines.push_back(std::format("  batch {:>4}/{:<4} {} | running loss {:.8f} | lr {:.4f}",
@@ -374,9 +398,15 @@ private:
 
         if (m_hasEpoch) {
             const auto& e = m_epoch;
-            lines.push_back(std::format("  elapsed {} | eta {} | {} positions/s | lr {:.4f} | |grad| {:.2e}",
-                detail::formatDuration(e.elapsed.count()), detail::formatDuration(e.eta.count()),
-                detail::formatCount(e.positionsPerSecond), e.learningRate, e.gradientNorm));
+            if (m_auto.enabled) {
+                lines.push_back(std::format("  elapsed {} | {} positions/s | lr {:.4f} | z {:+.1f} vs last progress | stale {}/{} | drops {}/{}",
+                    detail::formatDuration(e.elapsed.count()), detail::formatCount(e.positionsPerSecond), e.learningRate,
+                    e.improvementZ, e.epochsWithoutProgress, m_auto.patience, e.learningRateDrops, m_auto.maxDrops));
+            } else {
+                lines.push_back(std::format("  elapsed {} | eta {} | {} positions/s | lr {:.4f} | |grad| {:.2e}",
+                    detail::formatDuration(e.elapsed.count()), detail::formatDuration(e.eta.count()),
+                    detail::formatCount(e.positionsPerSecond), e.learningRate, e.gradientNorm));
+            }
             lines.emplace_back();
 
             const bool overfitting = e.epoch > e.bestEpoch + 2;
@@ -427,6 +457,7 @@ private:
     bool m_started {};
     const Layout* m_layout {};
     size_t m_epochs {};
+    AutoStopConfig m_auto {};
     uint64_t m_trainingPositions {};
     double m_engineLoss {};
     std::vector<std::string> m_header;

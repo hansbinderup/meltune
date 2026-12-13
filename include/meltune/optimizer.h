@@ -93,6 +93,7 @@ enum class ScheduleType : uint8_t {
     Constant,
     Step, /* lr * rate^(epoch / every) */
     Cosine, /* linear warmup, then cosine decay from lr to lr * minFactor */
+    Plateau, /* lr * rate^drops - the tuner drops the lr when the validation loss stops improving (--epochs auto) */
 };
 
 struct ScheduleConfig {
@@ -113,6 +114,7 @@ inline double learningRateAt(const ScheduleConfig& config, double epoch, size_t 
 
     switch (config.type) {
     case ScheduleType::Constant:
+    case ScheduleType::Plateau:
         return config.learningRate;
     case ScheduleType::Step:
         return config.learningRate * std::pow(config.dropRate, std::floor(epoch / static_cast<double>(std::max<size_t>(config.dropEvery, 1))));
@@ -149,6 +151,8 @@ constexpr std::string_view toString(ScheduleType type)
         return "step";
     case ScheduleType::Cosine:
         return "cosine";
+    case ScheduleType::Plateau:
+        return "plateau";
     }
     return "?";
 }

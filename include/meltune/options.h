@@ -27,7 +27,13 @@ struct Options {
 };
 
 inline constexpr std::string_view s_optionsHelp = R"(tuning options:
-  --epochs N            passes over the training data (default 100)
+  --epochs N|auto       passes over the training data (default 100). auto: drop the lr when the
+                        validation loss stops improving significantly, stop when it has converged
+                        or starts to overfit
+  --auto-z X            auto: z of the validation improvement that counts as progress (default 1.0)
+  --auto-patience N     auto: epochs without progress before an lr drop (default 5)
+  --auto-drops N        auto: lr drops before stopping (default 3)
+  --max-epochs N        auto: hard limit (default 1000)
   --batch N             positions per step, 0 = full batch (default 16384)
   --optimizer NAME      adam | adamw | nadam (default adam)
   --weight-decay X      adamw weight decay (default 0)
@@ -35,7 +41,7 @@ inline constexpr std::string_view s_optionsHelp = R"(tuning options:
   --lr X                learning rate in eval units (default 1.0)
   --schedule NAME       step | cosine | constant (default step)
   --drop-every N        step: epochs between lr drops (default 25)
-  --drop-rate X         step: lr multiplier per drop (default 0.3)
+  --drop-rate X         step / auto: lr multiplier per drop (default 0.3)
   --warmup N            epochs of linear lr warmup (default 0)
   --min-lr X            cosine: final lr relative to the initial (default 0.01)
   --loss NAME           mse | bce (default mse)
@@ -101,8 +107,18 @@ inline std::vector<std::string> parseOptions(const std::vector<std::string>& arg
 
         const std::string_view value = args[++i];
 
-        if (flag == "--epochs")
+        if (flag == "--epochs" && value == "auto")
+            c.autoStop.enabled = true;
+        else if (flag == "--epochs")
             c.epochs = detail::parseNumber<size_t>(flag, value);
+        else if (flag == "--auto-z")
+            c.autoStop.threshold = detail::parseNumber<double>(flag, value);
+        else if (flag == "--auto-patience")
+            c.autoStop.patience = detail::parseNumber<size_t>(flag, value);
+        else if (flag == "--auto-drops")
+            c.autoStop.maxDrops = detail::parseNumber<size_t>(flag, value);
+        else if (flag == "--max-epochs")
+            c.autoStop.maxEpochs = detail::parseNumber<size_t>(flag, value);
         else if (flag == "--batch")
             c.batchSize = detail::parseNumber<size_t>(flag, value);
         else if (flag == "--lr")

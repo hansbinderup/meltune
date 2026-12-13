@@ -203,6 +203,53 @@ inline double averageLoss(const Dataset& data, std::span<const float> targets, c
     return data.size() == 0 ? 0.0 : total / static_cast<double>(data.size());
 }
 
+/* the loss of every position - for paired comparisons of two parameter sets (see compareLosses) */
+inline void positionLosses(const Dataset& data, std::span<const float> targets, const Parameters& params, double K, Loss loss,
+    std::vector<double>& out)
+{
+    out.resize(data.size());
+    forEachChunk(0, data.size(), [&](size_t, size_t first, size_t last) {
+        for (size_t i = first; i < last; i++) {
+            out[i] = lossOf(loss, targets[i], sigmoid(K, evaluate(data, i, params)));
+        }
+    });
+}
+
+/*
+ * paired comparison of two parameter sets on the same positions: the mean loss difference a - b
+ * and its standard error. a z below -2 means a is better than b with ~98% confidence - unlike two
+ * average losses, the paired difference cancels out how hard the individual positions are.
+ */
+struct LossComparison {
+    double mean = 0.0;
+    double standardError = 0.0;
+
+    double z() const
+    {
+        return standardError > 0.0 ? mean / standardError : 0.0;
+    }
+};
+
+inline LossComparison compareLosses(std::span<const double> a, std::span<const double> b)
+{
+    const size_t n = std::min(a.size(), b.size());
+    if (n < 2) {
+        return {};
+    }
+
+    double sum = 0.0;
+    double sumSquares = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double d = a[i] - b[i];
+        sum += d;
+        sumSquares += d * d;
+    }
+
+    const double mean = sum / static_cast<double>(n);
+    const double variance = std::max(0.0, (sumSquares - sum * mean) / static_cast<double>(n - 1));
+    return { mean, std::sqrt(variance / static_cast<double>(n)) };
+}
+
 /* the average loss of the engine's own static evaluation */
 inline double staticEvalLoss(const Dataset& data, std::span<const float> targets, double K, Loss loss)
 {

@@ -7,7 +7,7 @@ A Texel style tuner for hand crafted chess evaluations that any engine can plug 
 * **Zero cost for the engine.** The engine only includes `meltune/trace.h`. Its trace macros expand to nothing unless `MELTUNE_TRACING` is defined, so the evaluation of a normal build is untouched (for Meltdown the `.text` section of the engine is byte for byte identical with and without meltune).
 * **Engine agnostic.** The engine writes its traces to a `.mlt` file once. The `meltune` binary tunes that file, with no engine code involved. Engines in other languages only need to write the (simple) file format below.
 * **Fast.** Positions are stored as sparse coefficients in one contiguous array and tuned with mini-batches on all cores.
-* **Modern optimisation.** Adam, AdamW or NAdam, step or cosine learning rate schedules with warmup, MSE or cross entropy loss, a fitted K, blending of game results with search scores, a validation set with early stopping, and the best validation parameters are kept.
+* **Modern optimisation.** Adam, AdamW or NAdam, `--epochs auto` (the tuner decides when it has converged or starts to overfit), step or cosine learning rate schedules with warmup, MSE or cross entropy loss, a fitted K, blending of game results with search scores, a validation set with early stopping, and the best validation parameters are kept.
 * **Non linear terms.** Terms whose sum goes through a curve, like a king danger score that is squared, and complexity (initiative) terms that scale the score towards a draw, are tuned with exact gradients (see [Non linear terms](#non-linear-terms-king-safety) and [Complexity](#complexity-initiative)).
 * **SPSA for search parameters.** `meltune spsa` tunes the parameters you can only measure by playing games (search margins, reductions, time management), with fastchess playing the games. It reads the OpenBench SPSA input format, and its default method reached the same strength as OpenBench style SPSA with about a third of the games in our simulations. Chess960 is supported.
 * **Numbers for the humans.** A live dashboard while tuning, plus per term standard errors, coverage and a per table report: which terms the data actually determines, which are noise, and how far the tune moved from the engine's current values.
@@ -259,7 +259,13 @@ Without a build system: `g++ -O3 -std=c++20 -pthread -Iinclude src/main.cpp -o m
 ## Options
 
 ```
---epochs N            passes over the training data (default 100)
+--epochs N|auto       passes over the training data (default 100). auto: drop the lr when the
+                      validation loss stops improving significantly, stop when it has converged
+                      or starts to overfit
+--auto-z X            auto: z of the validation improvement that counts as progress (default 1.0)
+--auto-patience N     auto: epochs without progress before an lr drop (default 5)
+--auto-drops N        auto: lr drops before stopping (default 3)
+--max-epochs N        auto: hard limit (default 1000)
 --batch N             positions per step, 0 = full batch (default 16384)
 --optimizer NAME      adam | adamw | nadam (default adam)
 --weight-decay X      adamw weight decay (default 0)
@@ -267,7 +273,7 @@ Without a build system: `g++ -O3 -std=c++20 -pthread -Iinclude src/main.cpp -o m
 --lr X                learning rate in eval units (default 1.0)
 --schedule NAME       step | cosine | constant (default step)
 --drop-every N        step: epochs between lr drops (default 25)
---drop-rate X         step: lr multiplier per drop (default 0.3)
+--drop-rate X         step / auto: lr multiplier per drop (default 0.3)
 --warmup N            epochs of linear lr warmup (default 0)
 --min-lr X            cosine: final lr relative to the initial (default 0.01)
 --loss NAME           mse | bce (default mse)
@@ -284,6 +290,17 @@ Without a build system: `g++ -O3 -std=c++20 -pthread -Iinclude src/main.cpp -o m
 --log FILE            write progress as json lines
 --plain               plain output instead of the live dashboard
 ```
+
+### Letting the tuner decide when to stop
+
+With `--epochs auto` there's no epoch count to pick. After every epoch the tuner compares the loss of each validation position with the last parameters that made progress. It's a paired test: the mean loss difference divided by its standard error gives a z score. Pairing cancels out how hard the individual positions are, so even small improvements show up.
+
+* **Progress:** z below -1 (`--auto-z`). The new parameters become the reference.
+* **Plateau:** no progress for 5 epochs (`--auto-patience`). The learning rate is cut by `--drop-rate` (x0.3).
+* **Converged:** still no progress after 3 cuts (`--auto-drops`). The tune stops.
+* **Overfitting:** the validation loss is significantly worse than the best one (z above 2) while the training loss is lower than at the best epoch, for 5 epochs. The tune stops.
+
+Either way the parameters with the best validation loss are kept. On 400k positions of Meltdown traces, auto stopped by itself after 48 epochs at the same validation loss as the 100 epoch default (0.06848 vs 0.06848). Larger data sets make the test more sensitive, so they train for longer before it stops.
 
 ## What the numbers mean
 
