@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace meltune {
@@ -40,7 +41,21 @@ inline double sigmoid(double K, double E)
     return 1.0 / (1.0 + std::exp(-K * E / 400.0));
 }
 
-inline double linearEvaluation(const Dataset& data, size_t i, const Parameters& params)
+/* the inputs of one group instance: x_mg and x_eg */
+inline std::pair<double, double> groupInputs(const Dataset& data, const GroupInstance& instance, const Parameters& params)
+{
+    const size_t P = data.parameters();
+    double mg = 0.0;
+    double eg = 0.0;
+    for (const auto& c : data.coefficientsOf(instance)) {
+        mg += c.weight * params[c.index];
+        eg += c.weight * params[P + c.index];
+    }
+    return { mg, eg };
+}
+
+/* the evaluation the tuner models: linear terms + non linear groups (see dataset.h) */
+inline double evaluate(const Dataset& data, size_t i, const Parameters& params)
 {
     const size_t P = data.parameters();
     double mg = 0.0;
@@ -51,7 +66,49 @@ inline double linearEvaluation(const Dataset& data, size_t i, const Parameters& 
         eg += c.weight * params[P + c.index];
     }
 
+    for (const auto& instance : data.instancesOf(i)) {
+        const auto& group = data.layout.groups[instance.group];
+        const auto [xmg, xeg] = groupInputs(data, instance, params);
+        mg += instance.sign * group.mg(xmg);
+        eg += instance.sign * group.eg(xeg);
+    }
+
     return mg * data.mgFactor[i] + eg * data.egFactor[i] + data.offset[i];
+}
+
+/* kept for engines that use the old name - the evaluation is only linear when there are no groups */
+inline double linearEvaluation(const Dataset& data, size_t i, const Parameters& params)
+{
+    return evaluate(data, i, params);
+}
+
+/*
+ * calls fn(index, dmg, deg) for every parameter that position i depends on, with the derivative of
+ * the evaluation with respect to the mg and eg value of that parameter. an index can be passed more
+ * than once (eg. a linear term that is also a group input) - the derivatives add up.
+ */
+template<typename Fn>
+inline void forEachDerivative(const Dataset& data, size_t i, const Parameters& params, Fn&& fn)
+{
+    const double mgFactor = data.mgFactor[i];
+    const double egFactor = data.egFactor[i];
+
+    for (const auto& c : data.coefficientsOf(i)) {
+        fn(c.index, mgFactor * c.weight, egFactor * c.weight);
+    }
+
+    for (const auto& instance : data.instancesOf(i)) {
+        const auto& group = data.layout.groups[instance.group];
+        const auto [xmg, xeg] = groupInputs(data, instance, params);
+        const double mgBase = mgFactor * instance.sign * group.mg.derivative(xmg);
+        const double egBase = egFactor * instance.sign * group.eg.derivative(xeg);
+        if (mgBase == 0.0 && egBase == 0.0) {
+            continue;
+        }
+        for (const auto& c : data.coefficientsOf(instance)) {
+            fn(c.index, mgBase * c.weight, egBase * c.weight);
+        }
+    }
 }
 
 inline double lossOf(Loss loss, double target, double S)
@@ -96,7 +153,7 @@ inline std::vector<float> computeTargets(const Dataset& data, double K, double l
 inline double averageLoss(const Dataset& data, std::span<const float> targets, const Parameters& params, double K, Loss loss)
 {
     const double total = parallelSum(0, data.size(), [&](size_t i) {
-        return lossOf(loss, targets[i], sigmoid(K, linearEvaluation(data, i, params)));
+        return lossOf(loss, targets[i], sigmoid(K, evaluate(data, i, params)));
     });
 
     return data.size() == 0 ? 0.0 : total / static_cast<double>(data.size());
@@ -195,16 +252,25 @@ private:
 
         double total = 0.0;
         for (size_t i = first; i < last; i++) {
-            const double S = sigmoid(K, linearEvaluation(data, i, params));
+            const double S = sigmoid(K, evaluate(data, i, params));
             const double dE = lossDerivative(loss, K, targets[i], S);
             total += lossOf(loss, targets[i], S);
 
-            const double mgBase = dE * data.mgFactor[i];
-            const double egBase = dE * data.egFactor[i];
-            for (const auto& c : data.coefficientsOf(i)) {
-                out[c.index] += mgBase * c.weight;
-                out[P + c.index] += egBase * c.weight;
+            if (!data.hasGroups()) {
+                /* fast path - the plain linear model */
+                const double mgBase = dE * data.mgFactor[i];
+                const double egBase = dE * data.egFactor[i];
+                for (const auto& c : data.coefficientsOf(i)) {
+                    out[c.index] += mgBase * c.weight;
+                    out[P + c.index] += egBase * c.weight;
+                }
+                continue;
             }
+
+            forEachDerivative(data, i, params, [&](uint16_t index, double dmg, double deg) {
+                out[index] += dE * dmg;
+                out[P + index] += dE * deg;
+            });
         }
 
         return total;
@@ -227,6 +293,9 @@ inline std::vector<uint64_t> computeCoverage(const Dataset& data)
     for (const auto& c : data.coefficients) {
         coverage[c.index]++;
     }
+    for (const auto& c : data.groupCoefficients) {
+        coverage[c.index]++;
+    }
 
     return coverage;
 }
@@ -246,7 +315,7 @@ inline TraceCheck checkTraces(const Dataset& data)
     size_t worstIndex = 0;
 
     for (size_t i = 0; i < data.size(); i++) {
-        const double deviation = std::abs(linearEvaluation(data, i, data.layout.current) - data.staticEval[i]);
+        const double deviation = std::abs(evaluate(data, i, data.layout.current) - data.staticEval[i]);
         total += deviation;
         if (deviation > worst) {
             worst = deviation;
@@ -277,16 +346,14 @@ inline Parameters standardErrors(const Dataset& data, std::span<const float> tar
         double chunkResidual = 0.0;
 
         for (size_t i = first; i < last; i++) {
-            const double S = sigmoid(K, linearEvaluation(data, i, params));
+            const double S = sigmoid(K, evaluate(data, i, params));
             chunkResidual += (targets[i] - S) * (targets[i] - S);
 
             const double dS = K / 400.0 * S * (1.0 - S);
-            const double mgBase = dS * data.mgFactor[i];
-            const double egBase = dS * data.egFactor[i];
-            for (const auto& c : data.coefficientsOf(i)) {
-                curvature[c.index] += (mgBase * c.weight) * (mgBase * c.weight);
-                curvature[P + c.index] += (egBase * c.weight) * (egBase * c.weight);
-            }
+            forEachDerivative(data, i, params, [&](uint16_t index, double dmg, double deg) {
+                curvature[index] += (dS * dmg) * (dS * dmg);
+                curvature[P + index] += (dS * deg) * (dS * deg);
+            });
         }
 
         residuals[thread] = chunkResidual;

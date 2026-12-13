@@ -25,7 +25,8 @@
 namespace meltune {
 
 enum class Init : uint8_t {
-    Zero, /* start from scratch - avoids getting stuck around the engine's current values */
+    Zero, /* start from scratch - avoids getting stuck around the engine's current values
+           * (group inputs still start from their current values: a quadratic term has no gradient at 0) */
     Current, /* start from the engine's current values - fine tuning */
 };
 
@@ -163,6 +164,12 @@ public:
         });
 
         Parameters params = m_config.init == Init::Current ? m_train.layout.current : Parameters(2 * P, 0.0);
+        if (m_config.init == Init::Zero) {
+            for (const auto& c : m_train.groupCoefficients) {
+                params[c.index] = m_train.layout.current[c.index];
+                params[P + c.index] = m_train.layout.current[P + c.index];
+            }
+        }
         Parameters gradient(2 * P, 0.0);
         Parameters previous(2 * P, 0.0);
         Optimizer optimizer(m_config.optimizer, 2 * P);

@@ -8,6 +8,7 @@ A Texel style tuner for hand crafted chess evaluations that any engine can plug 
 * **Engine agnostic.** The engine writes its traces to a `.mlt` file once. The `meltune` binary tunes that file, with no engine code involved. Engines in other languages only need to write the (simple) file format below.
 * **Fast.** Positions are stored as sparse coefficients in one contiguous array and tuned with mini-batches on all cores.
 * **Modern optimisation.** Adam, AdamW or NAdam, step or cosine learning rate schedules with warmup, MSE or cross entropy loss, a fitted K, blending of game results with search scores, a validation set with early stopping, and the best validation parameters are kept.
+* **Non linear terms.** Terms whose sum goes through a curve, like a king danger score that is squared, are tuned through the curve with exact gradients (see [Non linear terms](#non-linear-terms-king-safety)).
 * **SPSA for search parameters.** `meltune spsa` tunes the parameters you can only measure by playing games (search margins, reductions, time management), with fastchess playing the games. It reads the OpenBench SPSA input format, and its default method reached the same strength as OpenBench style SPSA with about a third of the games in our simulations. Chess960 is supported.
 * **Numbers for the humans.** A live dashboard while tuning, plus per term standard errors, coverage and a per table report: which terms the data actually determines, which are noise, and how far the tune moved from the engine's current values.
 
@@ -69,7 +70,40 @@ for (each position in the book) {
 }
 ```
 
-The tuner reproduces the evaluation as `mgFactor * Σ w·mg + egFactor * Σ w·eg + offset`. Put every scaling the evaluation does (phase, endgame scale factors, fifty move scaling) into the two factors, and everything the tuner should not touch into `offset`.
+The tuner reproduces the evaluation as `mgFactor * Σ w·mg + egFactor * Σ w·eg + offset` (plus the non linear groups below, if any). Put every scaling the evaluation does (phase, endgame scale factors, fifty move scaling) into the two factors, and everything the tuner should not touch into `offset`.
+
+### Non linear terms (king safety)
+
+Some terms are summed first and then transformed, like a king safety that adds up attack weights into a danger score and squares it. meltune models these as **groups**:
+
+```
+x = Σ w·value                 (the group's inputs, one sum for mg and one for eg)
+f(x) = scale · clamp(x, low, high)^power / divisor          (power 1 or 2)
+E += sign · (mgFactor · f_mg(x_mg) + egFactor · f_eg(x_eg))
+```
+
+The inputs are ordinary terms from the same term list, so they get names, coverage and standard errors like every other term. A position holds one instance of a group per place it's applied, usually once per king with sign +1 for white's king and -1 for black's. Trace the inputs of each instance into their own trace instead of the linear one:
+
+```cpp
+// engine side: the danger terms are traced per king, from the defending king's point of view
+MELTUNE_TRACE(static inline std::array<TermTracer, 2> s_safetyTrace {};)
+#define ADD_DANGER(term, index, king, count) MELTUNE_TRACE(s_safetyTrace[king].term[index] += count;)
+
+// export: describe the group once in the layout
+const uint16_t kingSafety = layout.addGroup({
+    .name = "king safety",
+    .mg = { .scale = -1.0, .power = 2, .divisor = 720.0, .low = 0.0, .high = 4000.0 }, // -min(max(x, 0), 4000)^2 / 720
+    .eg = { .scale = -1.0, .power = 1, .divisor = 20.0, .low = 0.0 },                  // -max(x, 0) / 20
+});
+
+const std::array<meltune::GroupTrace, 2> groups {
+    meltune::GroupTrace { kingSafety, +1, meltune::flatTrace(s_safetyTrace[White]) },
+    meltune::GroupTrace { kingSafety, -1, meltune::flatTrace(s_safetyTrace[Black]) },
+};
+writer.add(info, meltune::flatTrace(g_trace), groups);
+```
+
+A quadratic term has no gradient at 0, so with `--init zero` the group inputs still start from the engine's current values (the linear terms start from 0 as usual). `meltune info` prints the groups and the trace check covers them, so a wrong transform shows up as a deviation before you tune.
 
 ### 4. Check and tune
 
@@ -246,10 +280,13 @@ Little endian. A header, followed by one record per position until the end of th
 
 ```
 header:
-  char[8]   "MELTUNE1"
+  char[8]   "MELTUNE2"
   u32       number of tables
   per table: u16 name length, name bytes, u32 size
   f64[2*P]  current values: mg[0..P) then eg[0..P)    (P = sum of all table sizes, max 65536)
+  u32       number of groups
+  per group: u16 name length, name bytes, then for mg and eg:
+             f64 scale, i32 power, f64 divisor, f64 low, f64 high
 
 position:
   f32       result        (1.0 / 0.5 / 0.0, white's pov)
@@ -260,7 +297,11 @@ position:
   f32       static eval   (white's pov)
   u16       n
   n x { u16 parameter index, i16 weight }
+  u8        number of group instances
+  per instance: u16 group, i8 sign, u16 n, n x { u16 parameter index, i16 weight }
 ```
+
+Files with the older `MELTUNE1` magic (no groups section, no group instances) still load.
 
 ## Library
 

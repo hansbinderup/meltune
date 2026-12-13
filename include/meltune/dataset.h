@@ -6,14 +6,26 @@
  * a dataset holds the traced positions in a compact CSR layout (all coefficients of all positions
  * in one contiguous array) together with the term layout and the engine's current values.
  *
- * it can be built in memory (Dataset::add) or streamed to / loaded from a .mlt file, which is how
- * an engine hands its traces to the standalone tuner. the file format (little endian):
+ * evaluation of a position:
+ *
+ *   E = mgFactor * sum(w * mg[i]) + egFactor * sum(w * eg[i]) + offset          (linear terms)
+ *     + sum over group instances: sign * (mgFactor * f_mg(x_mg) + egFactor * f_eg(x_eg))
+ *
+ * a group is a non linear term: its inputs are summed (x = sum(w * value)) and the sum is
+ * transformed, eg. king safety: x is the king danger and f_mg(x) = -max(x, 0)^2 / 720. a position
+ * has one instance of a group for each place it's applied (eg. once per king, with sign +1 for
+ * white's king and -1 for black's).
+ *
+ * a dataset can be built in memory (Dataset::add) or streamed to / loaded from a .mlt file, which
+ * is how an engine hands its traces to the standalone tuner. the file format (little endian):
  *
  *   header:
- *     char[8]   magic "MELTUNE1"
+ *     char[8]   magic "MELTUNE2"
  *     u32       number of term tables
  *     per table: u16 name length, name bytes, u32 size
  *     f64[2*P]  current values, mg[0..P) then eg[0..P)     (P = sum of all table sizes)
+ *     u32       number of groups
+ *     per group: u16 name length, name bytes, then for mg and eg: f64 scale, i32 power, f64 divisor, f64 low, f64 high
  *   then until end of file, per position:
  *     f32       result            (0.0 loss, 0.5 draw, 1.0 win - white's point of view)
  *     f32       score             (search score in engine units, white's pov - NaN when unknown)
@@ -21,10 +33,11 @@
  *     f32       eg factor         (same for eg: phase, eg scale factor, 50 move scaling, ...)
  *     f32       offset            (untraced part of the evaluation, white's pov - added as is)
  *     f32       static eval       (the engine's static evaluation, white's pov)
- *     u16       number of coefficients
- *     per coefficient: u16 parameter index, i16 weight
+ *     u16       number of coefficients, then per coefficient: u16 parameter index, i16 weight
+ *     u8        number of group instances, then per instance:
+ *               u16 group, i8 sign, u16 number of coefficients, coefficients as above
  *
- * linear evaluation of a position:  mgFactor * sum(w * mg[i]) + egFactor * sum(w * eg[i]) + offset
+ * files with the magic "MELTUNE1" (no groups) are read as well.
  */
 
 #include "meltune/trace.h"
@@ -45,7 +58,8 @@
 
 namespace meltune {
 
-inline constexpr char s_fileMagic[8] = { 'M', 'E', 'L', 'T', 'U', 'N', 'E', '1' };
+inline constexpr char s_fileMagic[8] = { 'M', 'E', 'L', 'T', 'U', 'N', 'E', '2' };
+inline constexpr char s_fileMagicV1[8] = { 'M', 'E', 'L', 'T', 'U', 'N', 'E', '1' };
 inline constexpr size_t s_maxParameters = std::numeric_limits<uint16_t>::max() + 1;
 
 enum Phase : uint8_t {
@@ -56,6 +70,37 @@ enum Phase : uint8_t {
 struct Coefficient {
     uint16_t index;
     int16_t weight;
+};
+
+/* f(x) = scale * clamp(x, low, high)^power / divisor - power is 1 or 2 */
+struct Transform {
+    double scale = 1.0;
+    int32_t power = 1;
+    double divisor = 1.0;
+    double low = -std::numeric_limits<double>::infinity();
+    double high = std::numeric_limits<double>::infinity();
+
+    double operator()(double x) const
+    {
+        const double c = std::clamp(x, low, high);
+        return scale * (power == 2 ? c * c : c) / divisor;
+    }
+
+    /* df/dx - 0 where x is clamped */
+    double derivative(double x) const
+    {
+        if (x <= low || x >= high) {
+            return 0.0;
+        }
+        return scale * (power == 2 ? 2.0 * x : 1.0) / divisor;
+    }
+};
+
+/* a non linear term, eg. king safety */
+struct Group {
+    std::string name;
+    Transform mg;
+    Transform eg;
 };
 
 /* everything about a position except its coefficients */
@@ -75,10 +120,11 @@ struct Table {
     uint32_t offset; /* index of the first parameter */
 };
 
-/* the term layout of an engine: tables + the values the engine currently uses */
+/* the term layout of an engine: tables + the values the engine currently uses + non linear groups */
 struct Layout {
     std::vector<Table> tables;
     std::vector<double> current; /* 2 * parameters: mg values followed by eg values */
+    std::vector<Group> groups;
 
     size_t parameters() const
     {
@@ -109,6 +155,13 @@ struct Layout {
         current[parameters() + index] = eg;
     }
 
+    /* returns the index of the new group */
+    uint16_t addGroup(Group group)
+    {
+        groups.push_back(std::move(group));
+        return static_cast<uint16_t>(groups.size() - 1);
+    }
+
     /* "psqtKnights[12]" */
     std::string parameterName(size_t index) const
     {
@@ -120,6 +173,21 @@ struct Layout {
 
         return "?";
     }
+};
+
+/* one application of a group in a position, as given by the engine */
+struct GroupTrace {
+    uint16_t group;
+    int8_t sign; /* +1: added to white's score, -1: to black's */
+    std::span<const int16_t> trace; /* dense trace of the group's inputs (same layout as the linear trace) */
+};
+
+/* one application of a group in a position, as stored */
+struct GroupInstance {
+    uint16_t group;
+    int8_t sign;
+    uint64_t begin; /* coefficients [begin, end) in Dataset::groupCoefficients */
+    uint64_t end;
 };
 
 namespace detail {
@@ -162,6 +230,44 @@ T readValue(const uint8_t*& ptr, const uint8_t* end)
     return value;
 }
 
+inline std::string readString(const uint8_t*& ptr, const uint8_t* end)
+{
+    const auto length = readValue<uint16_t>(ptr, end);
+    if (static_cast<size_t>(end - ptr) < length) {
+        throw std::runtime_error("meltune: unexpected end of dataset file");
+    }
+
+    std::string s(reinterpret_cast<const char*>(ptr), length);
+    ptr += length;
+    return s;
+}
+
+inline void writeString(std::FILE* f, const std::string& s)
+{
+    writeValue<uint16_t>(f, static_cast<uint16_t>(s.size()));
+    std::fwrite(s.data(), 1, s.size(), f);
+}
+
+inline void writeTransform(std::FILE* f, const Transform& t)
+{
+    writeValue(f, t.scale);
+    writeValue(f, t.power);
+    writeValue(f, t.divisor);
+    writeValue(f, t.low);
+    writeValue(f, t.high);
+}
+
+inline Transform readTransform(const uint8_t*& ptr, const uint8_t* end)
+{
+    Transform t;
+    t.scale = readValue<double>(ptr, end);
+    t.power = readValue<int32_t>(ptr, end);
+    t.divisor = readValue<double>(ptr, end);
+    t.low = readValue<double>(ptr, end);
+    t.high = readValue<double>(ptr, end);
+    return t;
+}
+
 /* turns a dense trace into its non zero coefficients */
 inline void sparsify(std::span<const int16_t> trace, std::vector<Coefficient>& out)
 {
@@ -172,25 +278,48 @@ inline void sparsify(std::span<const int16_t> trace, std::vector<Coefficient>& o
     }
 }
 
+inline void readCoefficients(const uint8_t*& ptr, const uint8_t* end, std::vector<Coefficient>& out)
+{
+    const auto count = readValue<uint16_t>(ptr, end);
+    if (static_cast<size_t>(end - ptr) < count * sizeof(Coefficient)) {
+        throw std::runtime_error("meltune: unexpected end of dataset file");
+    }
+
+    const size_t first = out.size();
+    out.resize(first + count);
+    std::memcpy(out.data() + first, ptr, count * sizeof(Coefficient));
+    ptr += count * sizeof(Coefficient);
+}
+
+inline void writeCoefficients(std::FILE* f, std::span<const Coefficient> coefficients)
+{
+    writeValue<uint16_t>(f, static_cast<uint16_t>(coefficients.size()));
+    std::fwrite(coefficients.data(), sizeof(Coefficient), coefficients.size(), f);
+}
+
 inline void writeHeader(std::FILE* f, const Layout& layout)
 {
     std::fwrite(s_fileMagic, 1, sizeof(s_fileMagic), f);
     writeValue<uint32_t>(f, static_cast<uint32_t>(layout.tables.size()));
     for (const auto& table : layout.tables) {
-        writeValue<uint16_t>(f, static_cast<uint16_t>(table.name.size()));
-        std::fwrite(table.name.data(), 1, table.name.size(), f);
+        writeString(f, table.name);
         writeValue<uint32_t>(f, table.size);
     }
 
     std::fwrite(layout.current.data(), sizeof(double), layout.current.size(), f);
+
+    writeValue<uint32_t>(f, static_cast<uint32_t>(layout.groups.size()));
+    for (const auto& group : layout.groups) {
+        writeString(f, group.name);
+        writeTransform(f, group.mg);
+        writeTransform(f, group.eg);
+    }
 }
 
-inline void writePosition(std::FILE* f, const PositionInfo& info, std::span<const Coefficient> coefficients)
+inline void writeInfo(std::FILE* f, const PositionInfo& info)
 {
     const float values[] = { info.result, info.score, info.mgFactor, info.egFactor, info.offset, info.staticEval };
     std::fwrite(values, sizeof(float), std::size(values), f);
-    writeValue<uint16_t>(f, static_cast<uint16_t>(coefficients.size()));
-    std::fwrite(coefficients.data(), sizeof(Coefficient), coefficients.size(), f);
 }
 
 }
@@ -208,15 +337,27 @@ public:
         detail::writeHeader(m_file.get(), layout);
     }
 
-    void add(const PositionInfo& info, std::span<const int16_t> trace)
+    void add(const PositionInfo& info, std::span<const int16_t> trace, std::span<const GroupTrace> groups = {})
     {
         if (trace.size() != m_parameters) {
             throw std::runtime_error("meltune: trace size does not match the layout");
         }
 
+        detail::writeInfo(m_file.get(), info);
+
         m_buffer.clear();
         detail::sparsify(trace, m_buffer);
-        detail::writePosition(m_file.get(), info, m_buffer);
+        detail::writeCoefficients(m_file.get(), m_buffer);
+
+        detail::writeValue<uint8_t>(m_file.get(), static_cast<uint8_t>(groups.size()));
+        for (const auto& g : groups) {
+            m_buffer.clear();
+            detail::sparsify(g.trace, m_buffer);
+            detail::writeValue<uint16_t>(m_file.get(), g.group);
+            detail::writeValue<int8_t>(m_file.get(), g.sign);
+            detail::writeCoefficients(m_file.get(), m_buffer);
+        }
+
         m_count++;
     }
 
@@ -234,7 +375,7 @@ private:
 
 /*
  * all positions in memory, struct of arrays + CSR coefficients
- * position i owns coefficients [begin[i], begin[i + 1])
+ * position i owns coefficients [begin[i], begin[i + 1]) and group instances [instanceBegin[i], instanceBegin[i + 1])
  */
 class Dataset {
 public:
@@ -248,6 +389,10 @@ public:
     std::vector<float> staticEval;
     std::vector<uint64_t> begin { 0 };
     std::vector<Coefficient> coefficients;
+
+    std::vector<uint64_t> instanceBegin { 0 };
+    std::vector<GroupInstance> instances;
+    std::vector<Coefficient> groupCoefficients;
 
     Dataset() = default;
     explicit Dataset(Layout l)
@@ -270,9 +415,24 @@ public:
         return !score.empty() && !std::isnan(score.front());
     }
 
+    bool hasGroups() const
+    {
+        return !instances.empty();
+    }
+
     std::span<const Coefficient> coefficientsOf(size_t i) const
     {
         return { coefficients.data() + begin[i], coefficients.data() + begin[i + 1] };
+    }
+
+    std::span<const GroupInstance> instancesOf(size_t i) const
+    {
+        return { instances.data() + instanceBegin[i], instances.data() + instanceBegin[i + 1] };
+    }
+
+    std::span<const Coefficient> coefficientsOf(const GroupInstance& instance) const
+    {
+        return { groupCoefficients.data() + instance.begin, groupCoefficients.data() + instance.end };
     }
 
     void reserve(size_t positions, size_t coefficientsPerPosition = 64)
@@ -282,34 +442,59 @@ public:
         }
 
         begin.reserve(positions + 1);
+        instanceBegin.reserve(positions + 1);
         coefficients.reserve(positions * coefficientsPerPosition);
     }
 
-    /* adds a position from a dense trace (see flatTrace) */
-    void add(const PositionInfo& info, std::span<const int16_t> trace)
+    /* adds a position from dense traces (see flatTrace) */
+    void add(const PositionInfo& info, std::span<const int16_t> trace, std::span<const GroupTrace> groups = {})
     {
         if (trace.size() != parameters()) {
             throw std::runtime_error("meltune: trace size does not match the layout");
         }
 
         detail::sparsify(trace, coefficients);
+        for (const auto& g : groups) {
+            const uint64_t first = groupCoefficients.size();
+            detail::sparsify(g.trace, groupCoefficients);
+            instances.push_back({ g.group, g.sign, first, groupCoefficients.size() });
+        }
+
         pushInfo(info);
     }
 
-    /* adds a position from its non zero coefficients */
-    void add(const PositionInfo& info, std::span<const Coefficient> coeffs)
+    /* copies position i of another dataset with the same layout */
+    void addFrom(const Dataset& other, size_t i)
     {
+        const auto coeffs = other.coefficientsOf(i);
         coefficients.insert(coefficients.end(), coeffs.begin(), coeffs.end());
-        pushInfo(info);
+
+        for (const auto& instance : other.instancesOf(i)) {
+            const auto groupCoeffs = other.coefficientsOf(instance);
+            const uint64_t first = groupCoefficients.size();
+            groupCoefficients.insert(groupCoefficients.end(), groupCoeffs.begin(), groupCoeffs.end());
+            instances.push_back({ instance.group, instance.sign, first, groupCoefficients.size() });
+        }
+
+        pushInfo(other.info(i));
     }
 
     void save(const std::string& path) const
     {
         const auto f = detail::openFile(path, "wb");
-
         detail::writeHeader(f.get(), layout);
+
         for (size_t i = 0; i < size(); i++) {
-            detail::writePosition(f.get(), info(i), coefficientsOf(i));
+            detail::writeInfo(f.get(), info(i));
+            detail::writeCoefficients(f.get(), coefficientsOf(i));
+
+            const auto inst = instancesOf(i);
+            detail::writeValue<uint8_t>(f.get(), static_cast<uint8_t>(inst.size()));
+            for (const auto& instance : inst) {
+                detail::writeValue<uint16_t>(f.get(), instance.group);
+                detail::writeValue<int8_t>(f.get(), instance.sign);
+                detail::writeCoefficients(f.get(), coefficientsOf(instance));
+            }
         }
     }
 
@@ -329,8 +514,13 @@ public:
         const uint8_t* ptr = bytes.data();
         const uint8_t* end = ptr + bytes.size();
 
-        if (bytes.size() < sizeof(s_fileMagic) || std::memcmp(ptr, s_fileMagic, sizeof(s_fileMagic)) != 0) {
-            throw std::runtime_error("meltune: " + path + " is not an meltune dataset");
+        if (bytes.size() < sizeof(s_fileMagic)) {
+            throw std::runtime_error("meltune: " + path + " is not a meltune dataset");
+        }
+
+        const bool v1 = std::memcmp(ptr, s_fileMagicV1, sizeof(s_fileMagicV1)) == 0;
+        if (!v1 && std::memcmp(ptr, s_fileMagic, sizeof(s_fileMagic)) != 0) {
+            throw std::runtime_error("meltune: " + path + " is not a meltune dataset");
         }
         ptr += sizeof(s_fileMagic);
 
@@ -338,14 +528,7 @@ public:
         const auto tables = detail::readValue<uint32_t>(ptr, end);
         uint32_t offset = 0;
         for (uint32_t t = 0; t < tables; t++) {
-            const auto nameLength = detail::readValue<uint16_t>(ptr, end);
-            if (static_cast<size_t>(end - ptr) < nameLength) {
-                throw std::runtime_error("meltune: unexpected end of dataset file");
-            }
-
-            std::string name(reinterpret_cast<const char*>(ptr), nameLength);
-            ptr += nameLength;
-
+            std::string name = detail::readString(ptr, end);
             const auto size = detail::readValue<uint32_t>(ptr, end);
             layout.tables.push_back({ std::move(name), size, offset });
             offset += size;
@@ -356,10 +539,21 @@ public:
             v = detail::readValue<double>(ptr, end);
         }
 
+        if (!v1) {
+            const auto groups = detail::readValue<uint32_t>(ptr, end);
+            for (uint32_t g = 0; g < groups; g++) {
+                Group group;
+                group.name = detail::readString(ptr, end);
+                group.mg = detail::readTransform(ptr, end);
+                group.eg = detail::readTransform(ptr, end);
+                layout.groups.push_back(std::move(group));
+            }
+        }
+
         Dataset data(std::move(layout));
 
-        /* rough estimate to avoid reallocations: 6 floats + count + ~48 coefficients per position */
-        data.reserve(std::min<size_t>(maxPositions, static_cast<size_t>(end - ptr) / (26 + 48 * 4) + 1), 48);
+        /* rough estimate to avoid reallocations: 6 floats + counts + ~48 coefficients per position */
+        data.reserve(std::min<size_t>(maxPositions, static_cast<size_t>(end - ptr) / (27 + 48 * 4) + 1), 48);
 
         while (ptr < end && data.size() < maxPositions) {
             PositionInfo info;
@@ -370,15 +564,22 @@ public:
             info.offset = detail::readValue<float>(ptr, end);
             info.staticEval = detail::readValue<float>(ptr, end);
 
-            const auto count = detail::readValue<uint16_t>(ptr, end);
-            if (static_cast<size_t>(end - ptr) < count * sizeof(Coefficient)) {
-                throw std::runtime_error("meltune: unexpected end of dataset file");
-            }
+            detail::readCoefficients(ptr, end, data.coefficients);
 
-            const size_t first = data.coefficients.size();
-            data.coefficients.resize(first + count);
-            std::memcpy(data.coefficients.data() + first, ptr, count * sizeof(Coefficient));
-            ptr += count * sizeof(Coefficient);
+            if (!v1) {
+                const auto count = detail::readValue<uint8_t>(ptr, end);
+                for (uint8_t n = 0; n < count; n++) {
+                    const auto group = detail::readValue<uint16_t>(ptr, end);
+                    const auto sign = detail::readValue<int8_t>(ptr, end);
+                    if (group >= data.layout.groups.size()) {
+                        throw std::runtime_error("meltune: dataset refers to an unknown group");
+                    }
+
+                    const uint64_t first = data.groupCoefficients.size();
+                    detail::readCoefficients(ptr, end, data.groupCoefficients);
+                    data.instances.push_back({ group, sign, first, data.groupCoefficients.size() });
+                }
+            }
 
             data.pushInfo(info);
         }
@@ -402,7 +603,7 @@ public:
         Dataset shuffled(layout);
         shuffled.reserve(size(), coefficients.size() / std::max<size_t>(size(), 1) + 1);
         for (const size_t i : order) {
-            shuffled.add(info(i), coefficientsOf(i));
+            shuffled.addFrom(*this, i);
         }
 
         *this = std::move(shuffled);
@@ -414,19 +615,16 @@ public:
         Dataset tail(layout);
         tail.reserve(size() - first, coefficients.size() / std::max<size_t>(size(), 1) + 1);
         for (size_t i = first; i < size(); i++) {
-            tail.add(info(i), coefficientsOf(i));
+            tail.addFrom(*this, i);
         }
 
-        for (auto* v : { &result, &score, &mgFactor, &egFactor, &offset, &staticEval }) {
-            v->resize(first);
-            v->shrink_to_fit();
+        Dataset head(layout);
+        head.reserve(first, coefficients.size() / std::max<size_t>(size(), 1) + 1);
+        for (size_t i = 0; i < first; i++) {
+            head.addFrom(*this, i);
         }
 
-        coefficients.resize(begin[first]);
-        coefficients.shrink_to_fit();
-        begin.resize(first + 1);
-        begin.shrink_to_fit();
-
+        *this = std::move(head);
         return tail;
     }
 
@@ -440,6 +638,7 @@ private:
         offset.push_back(info.offset);
         staticEval.push_back(info.staticEval);
         begin.push_back(coefficients.size());
+        instanceBegin.push_back(instances.size());
     }
 };
 

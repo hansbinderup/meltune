@@ -49,6 +49,17 @@ int info(const std::string& path, const meltune::Options& options)
     std::printf("results:       %.1f%% white wins | %.1f%% draws | %.1f%% black wins\n", 100.0 * wins / n, 100.0 * draws / n, 100.0 * losses / n);
     std::printf("parameters:    %zu in %zu tables (%zu never used)\n", data.parameters(), data.layout.tables.size(), unused);
     std::printf("coefficients:  %.1f per position\n", static_cast<double>(data.coefficients.size()) / n);
+    if (!data.layout.groups.empty()) {
+        std::printf("groups:        %.2f instances per position\n", static_cast<double>(data.instances.size()) / n);
+        const auto describe = [](const meltune::Transform& t) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "%g * clamp(x, %g, %g)^%d / %g", t.scale, t.low, t.high, t.power, t.divisor);
+            return std::string(buf);
+        };
+        for (const auto& group : data.layout.groups) {
+            std::printf("  %-20s mg: %s\n  %-20s eg: %s\n", group.name.c_str(), describe(group.mg).c_str(), "", describe(group.eg).c_str());
+        }
+    }
     std::printf("trace check:   avg deviation %.3f | max %.3f (position %zu)\n", check.averageDeviation, check.maxDeviation, check.worstPosition);
 
     for (const auto loss : { meltune::Loss::Mse, meltune::Loss::Bce }) {
