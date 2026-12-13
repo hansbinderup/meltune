@@ -4,27 +4,70 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   meson:
+    name: meson (${{ matrix.compiler }})
     strategy:
+      fail-fast: false
       matrix:
         compiler: [gcc, clang]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y meson ninja-build clang
-      - name: build and test
+      - name: build
         env:
           CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
         run: |
-          meson setup build
-          meson test -C build --print-errorlogs
+          meson setup build --werror
+          meson compile -C build
+      - name: unit tests
+        run: ./build/meltune-unit-tests --reporter junit --out unit-tests.xml --reporter console::out=-::colour-mode=ansi
+      - name: all tests (unit, tunables, command line, spsa simulation)
+        run: meson test -C build --print-errorlogs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-tests-${{ matrix.compiler }}
+          path: unit-tests.xml
+
+  sanitizers:
+    name: sanitizers (${{ matrix.sanitizer }})
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address+undefined, thread]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y meson ninja-build
+      - name: build
+        run: |
+          meson setup build -Dbuildtype=debugoptimized -Db_lundef=false \
+            -Db_sanitize=${{ matrix.sanitizer == 'thread' && 'thread' || 'address,undefined' }}
+          meson compile -C build
+      - name: tests
+        if: matrix.sanitizer != 'thread'
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: meson test -C build --print-errorlogs
+      - name: thread pool and tuner tests
+        if: matrix.sanitizer == 'thread'
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: ./build/meltune-unit-tests "[parallel],[tuner],[model]"
 
   cmake:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
       - run: |
           cmake -B build -G Ninja
           cmake --build build

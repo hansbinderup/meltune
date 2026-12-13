@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -226,7 +227,11 @@ struct LossComparison {
 
     double z() const
     {
-        return standardError > 0.0 ? mean / standardError : 0.0;
+        if (standardError > 0.0) {
+            return mean / standardError;
+        }
+        /* the same difference on every position: certain, unless there is no difference */
+        return mean < 0.0 ? -std::numeric_limits<double>::infinity() : (mean > 0.0 ? std::numeric_limits<double>::infinity() : 0.0);
     }
 };
 

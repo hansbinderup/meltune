@@ -14,6 +14,8 @@
         src = self;
 
         nativeBuildInputs = [ pkgs.meson pkgs.ninja pkgs.pkg-config ];
+        # catch2 only builds the tests - the installed headers have no dependencies
+        buildInputs = [ pkgs.catch2_3 ];
         doCheck = true;
 
         meta = {

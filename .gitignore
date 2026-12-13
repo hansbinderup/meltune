@@ -5,3 +5,5 @@ result-*
 *.mlt
 meltune-results.json
 compile_commands.json
+subprojects/*
+!subprojects/*.wrap

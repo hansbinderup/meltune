@@ -103,20 +103,16 @@ struct UciInfo {
     bool chess960 = false;
 };
 
-inline UciInfo queryEngine(const std::string& engine)
+/* the engine's answer to "uci" */
+inline UciInfo parseUciOutput(const std::string& output)
 {
-    const auto output = run("printf 'uci\\nquit\\n' | " + quote(engine));
-    if (!output) {
-        throw std::runtime_error("could not run " + engine);
-    }
-
     /* options that aren't playing strength parameters */
     static const std::vector<std::string> skip { "Hash", "Threads", "MultiPV", "Move Overhead", "MoveOverhead", "SyzygyProbeLimit",
         "SyzygyProbeDepth", "Contempt", "Skill Level", "UCI_Elo", "Minimum Thinking Time", "Slow Mover", "nodestime" };
 
     UciInfo info;
     static const std::regex spin(R"(option name (.+?) type spin default (-?\d+) min (-?\d+) max (-?\d+))");
-    std::istringstream lines(*output);
+    std::istringstream lines(output);
     std::string line;
     while (std::getline(lines, line)) {
         if (line.find("option name UCI_Chess960") != std::string::npos) {
@@ -135,9 +131,30 @@ inline UciInfo queryEngine(const std::string& engine)
     return info;
 }
 
-/* plays the game pairs of one perturbation with fastchess and returns the result of the plus side */
-inline std::optional<spsa::Outcome> playMatch(const Options& o, const spsa::Perturbation& pert, const std::vector<spsa::Parameter>& params,
-    const std::string& book, size_t concurrency, uint64_t seed, std::string& log)
+inline UciInfo queryEngine(const std::string& engine)
+{
+    const auto output = run("printf 'uci\\nquit\\n' | " + quote(engine));
+    if (!output) {
+        throw std::runtime_error("could not run " + engine);
+    }
+
+    return parseUciOutput(*output);
+}
+
+/* "Games: 16, Wins: 5, Losses: 3, Draws: 8, Points: ..." - the last one is the final result */
+inline std::optional<spsa::Outcome> parseMatchOutput(const std::string& output)
+{
+    static const std::regex games(R"(Games: (\d+), Wins: (\d+), Losses: (\d+), Draws: (\d+))");
+    std::optional<spsa::Outcome> outcome;
+    for (auto it = std::sregex_iterator(output.begin(), output.end(), games); it != std::sregex_iterator(); ++it) {
+        outcome = spsa::Outcome { std::stoul((*it)[2]), std::stoul((*it)[3]), std::stoul((*it)[4]) };
+    }
+    return outcome;
+}
+
+/* the fastchess command that plays the game pairs of one perturbation (plus vs minus) */
+inline std::string fastchessCommand(const Options& o, const spsa::Perturbation& pert, const std::vector<spsa::Parameter>& params,
+    const std::string& book, size_t concurrency, uint64_t seed)
 {
     const auto engineArgs = [&](const char* name, const std::vector<double>& values) {
         std::string args = std::format(" -engine cmd={} name={}", quote(o.engine), name);
@@ -167,18 +184,21 @@ inline std::optional<spsa::Outcome> playMatch(const Options& o, const spsa::Pert
         cmd += " " + o.fastchessArgs;
     }
 
+    return cmd;
+}
+
+/* plays the game pairs of one perturbation with fastchess and returns the result of the plus side */
+inline std::optional<spsa::Outcome> playMatch(const Options& o, const spsa::Perturbation& pert, const std::vector<spsa::Parameter>& params,
+    const std::string& book, size_t concurrency, uint64_t seed, std::string& log)
+{
+    const std::string cmd = fastchessCommand(o, pert, params, book, concurrency, seed);
     const auto output = run(cmd);
     if (!output) {
         log = "could not run fastchess: " + cmd;
         return std::nullopt;
     }
 
-    /* "Games: 16, Wins: 5, Losses: 3, Draws: 8, Points: ..." - the last one is the final result */
-    static const std::regex games(R"(Games: (\d+), Wins: (\d+), Losses: (\d+), Draws: (\d+))");
-    std::optional<spsa::Outcome> outcome;
-    for (auto it = std::sregex_iterator(output->begin(), output->end(), games); it != std::sregex_iterator(); ++it) {
-        outcome = spsa::Outcome { std::stoul((*it)[2]), std::stoul((*it)[3]), std::stoul((*it)[4]) };
-    }
+    const auto outcome = parseMatchOutput(*output);
 
     if (!outcome) {
         log = output->size() > 2000 ? output->substr(output->size() - 2000) : *output;

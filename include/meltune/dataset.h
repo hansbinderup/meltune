@@ -335,7 +335,7 @@ inline void sparsify(std::span<const int16_t> trace, std::vector<Coefficient>& o
     }
 }
 
-inline void readCoefficients(const uint8_t*& ptr, const uint8_t* end, std::vector<Coefficient>& out)
+inline void readCoefficients(const uint8_t*& ptr, const uint8_t* end, std::vector<Coefficient>& out, size_t parameters)
 {
     const auto count = readValue<uint16_t>(ptr, end);
     if (static_cast<size_t>(end - ptr) < count * sizeof(Coefficient)) {
@@ -344,14 +344,27 @@ inline void readCoefficients(const uint8_t*& ptr, const uint8_t* end, std::vecto
 
     const size_t first = out.size();
     out.resize(first + count);
-    std::memcpy(out.data() + first, ptr, count * sizeof(Coefficient));
+    if (count > 0) {
+        std::memcpy(out.data() + first, ptr, count * sizeof(Coefficient));
+    }
     ptr += count * sizeof(Coefficient);
+
+    for (size_t i = first; i < out.size(); i++) {
+        if (out[i].index >= parameters) {
+            throw std::runtime_error("meltune: dataset refers to a parameter outside the layout");
+        }
+    }
 }
 
 inline void writeCoefficients(std::FILE* f, std::span<const Coefficient> coefficients)
 {
+    if (coefficients.size() > std::numeric_limits<uint16_t>::max()) {
+        throw std::runtime_error("meltune: more than 65535 non zero coefficients in one trace");
+    }
     writeValue<uint16_t>(f, static_cast<uint16_t>(coefficients.size()));
-    std::fwrite(coefficients.data(), sizeof(Coefficient), coefficients.size(), f);
+    if (!coefficients.empty()) {
+        std::fwrite(coefficients.data(), sizeof(Coefficient), coefficients.size(), f);
+    }
 }
 
 inline void writeHeader(std::FILE* f, const Layout& layout)
@@ -395,6 +408,7 @@ public:
     TraceWriter(const std::string& path, const Layout& layout)
         : m_file(detail::openFile(path, "wb"))
         , m_parameters(layout.parameters())
+        , m_groups(layout.groups.size())
     {
         detail::writeHeader(m_file.get(), layout);
     }
@@ -404,6 +418,14 @@ public:
     {
         if (trace.size() != m_parameters || (!complexity.empty() && complexity.size() != m_parameters)) {
             throw std::runtime_error("meltune: trace size does not match the layout");
+        }
+        if (groups.size() > std::numeric_limits<uint8_t>::max()) {
+            throw std::runtime_error("meltune: more than 255 group instances in one position");
+        }
+        for (const auto& g : groups) {
+            if (g.trace.size() != m_parameters || g.group >= m_groups) {
+                throw std::runtime_error("meltune: group trace does not match the layout");
+            }
         }
 
         detail::writeInfo(m_file.get(), info);
@@ -436,6 +458,7 @@ public:
 private:
     detail::File m_file;
     size_t m_parameters;
+    size_t m_groups;
     size_t m_count {};
     std::vector<Coefficient> m_buffer;
 };
@@ -534,6 +557,14 @@ public:
     {
         if (trace.size() != parameters() || (!complexity.empty() && complexity.size() != parameters())) {
             throw std::runtime_error("meltune: trace size does not match the layout");
+        }
+        if (groups.size() > std::numeric_limits<uint8_t>::max()) {
+            throw std::runtime_error("meltune: more than 255 group instances in one position");
+        }
+        for (const auto& g : groups) {
+            if (g.trace.size() != parameters() || g.group >= layout.groups.size()) {
+                throw std::runtime_error("meltune: group trace does not match the layout");
+            }
         }
 
         detail::sparsify(trace, coefficients);
@@ -657,7 +688,7 @@ public:
             info.offset = detail::readValue<float>(ptr, end);
             info.staticEval = detail::readValue<float>(ptr, end);
 
-            detail::readCoefficients(ptr, end, data.coefficients);
+            detail::readCoefficients(ptr, end, data.coefficients, data.parameters());
 
             if (!v1) {
                 const auto count = detail::readValue<uint8_t>(ptr, end);
@@ -669,11 +700,11 @@ public:
                     }
 
                     const uint64_t first = data.groupCoefficients.size();
-                    detail::readCoefficients(ptr, end, data.groupCoefficients);
+                    detail::readCoefficients(ptr, end, data.groupCoefficients, data.parameters());
                     data.instances.push_back({ group, sign, first, data.groupCoefficients.size() });
                 }
 
-                detail::readCoefficients(ptr, end, data.complexityCoefficients);
+                detail::readCoefficients(ptr, end, data.complexityCoefficients, data.parameters());
             }
 
             data.pushInfo(info);

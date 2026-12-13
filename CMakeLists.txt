@@ -13,7 +13,7 @@ target_include_directories(meltune INTERFACE
 target_compile_features(meltune INTERFACE cxx_std_20)
 target_link_libraries(meltune INTERFACE Threads::Threads)
 
-option(MELTUNE_BUILD_TOOLS "Build the meltune binary and self test" ${PROJECT_IS_TOP_LEVEL})
+option(MELTUNE_BUILD_TOOLS "Build the meltune binary and the tests" ${PROJECT_IS_TOP_LEVEL})
 
 if(MELTUNE_BUILD_TOOLS)
   if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -24,24 +24,48 @@ if(MELTUNE_BUILD_TOOLS)
   set_target_properties(meltune-cli PROPERTIES OUTPUT_NAME meltune)
   target_link_libraries(meltune-cli PRIVATE meltune)
 
-  add_executable(meltune-selftest tests/selftest.cpp)
-  target_link_libraries(meltune-selftest PRIVATE meltune)
-
-  enable_testing()
-  add_test(NAME selftest COMMAND meltune-selftest)
-
   add_executable(meltune-spsa-sim tests/spsa_sim.cpp)
   target_link_libraries(meltune-spsa-sim PRIVATE meltune)
-  add_test(NAME spsa-sim COMMAND meltune-spsa-sim --quick)
 
-  add_executable(meltune-tunable-test tests/tunable_test.cpp)
-  target_link_libraries(meltune-tunable-test PRIVATE meltune)
-  add_test(NAME tunable COMMAND meltune-tunable-test)
+  if(PROJECT_IS_TOP_LEVEL)
+    find_package(Catch2 3 QUIET)
+    if(NOT Catch2_FOUND)
+      include(FetchContent)
+      FetchContent_Declare(Catch2 GIT_REPOSITORY https://github.com/catchorg/Catch2.git GIT_TAG v3.8.0 GIT_SHALLOW TRUE)
+      FetchContent_MakeAvailable(Catch2)
+    endif()
 
-  add_executable(meltune-tunable-test-spsa tests/tunable_test.cpp)
-  target_link_libraries(meltune-tunable-test-spsa PRIVATE meltune)
-  target_compile_definitions(meltune-tunable-test-spsa PRIVATE MELTUNE_SPSA)
-  add_test(NAME tunable-spsa COMMAND meltune-tunable-test-spsa)
+    enable_testing()
+
+    add_executable(meltune-unit-tests
+      tests/unit/test_trace.cpp
+      tests/unit/test_trace_disabled.cpp
+      tests/unit/test_dataset.cpp
+      tests/unit/test_model.cpp
+      tests/unit/test_optimizer.cpp
+      tests/unit/test_parallel.cpp
+      tests/unit/test_tuner.cpp
+      tests/unit/test_options.cpp
+      tests/unit/test_output.cpp
+      tests/unit/test_spsa.cpp)
+    target_link_libraries(meltune-unit-tests PRIVATE meltune Catch2::Catch2WithMain)
+    add_test(NAME unit COMMAND meltune-unit-tests)
+
+    add_executable(meltune-tunable-test tests/unit/test_tunable.cpp)
+    target_link_libraries(meltune-tunable-test PRIVATE meltune Catch2::Catch2WithMain)
+    add_test(NAME tunable COMMAND meltune-tunable-test)
+
+    add_executable(meltune-tunable-test-spsa tests/unit/test_tunable.cpp)
+    target_link_libraries(meltune-tunable-test-spsa PRIVATE meltune Catch2::Catch2WithMain)
+    target_compile_definitions(meltune-tunable-test-spsa PRIVATE MELTUNE_SPSA)
+    add_test(NAME tunable-spsa COMMAND meltune-tunable-test-spsa)
+
+    add_test(NAME spsa-sim COMMAND meltune-spsa-sim --quick)
+
+    add_executable(meltune-make-testdata tests/cli/make_testdata.cpp)
+    target_link_libraries(meltune-make-testdata PRIVATE meltune)
+    add_test(NAME cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_test.sh $<TARGET_FILE:meltune-cli> $<TARGET_FILE:meltune-make-testdata>)
+  endif()
 
   install(TARGETS meltune-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()

@@ -20,21 +20,42 @@ pkg.generate(name: 'meltune',
   subdirs: '.',
   libraries: ['-pthread'])
 
-# the standalone tuner and the self test are only built when meltune is the main project
+# the standalone tuner and the tests are only built when meltune is the main project
 if not meson.is_subproject() or get_option('tools')
   meltune_exe = executable('meltune', 'src/main.cpp',
     dependencies: meltune_dep,
     install: true)
 
-  selftest = executable('meltune-selftest', 'tests/selftest.cpp',
-    dependencies: meltune_dep)
-  test('selftest', selftest)
-
+  # spsa method comparison - `meltune-spsa-sim --grid` sweeps the adam settings
   spsa_sim = executable('meltune-spsa-sim', 'tests/spsa_sim.cpp',
     dependencies: meltune_dep)
-  test('spsa-sim', spsa_sim, args: ['--quick'])
+endif
 
-  test('tunable', executable('meltune-tunable-test', 'tests/tunable_test.cpp', dependencies: meltune_dep))
-  test('tunable-spsa', executable('meltune-tunable-test-spsa', 'tests/tunable_test.cpp',
-    dependencies: meltune_dep, cpp_args: ['-DMELTUNE_SPSA']))
+if not meson.is_subproject()
+  catch2_dep = dependency('catch2-with-main', version: '>=3.0', default_options: ['tests=false', 'install=false'])
+
+  unit_tests = executable('meltune-unit-tests',
+    'tests/unit/test_trace.cpp',
+    'tests/unit/test_trace_disabled.cpp',
+    'tests/unit/test_dataset.cpp',
+    'tests/unit/test_model.cpp',
+    'tests/unit/test_optimizer.cpp',
+    'tests/unit/test_parallel.cpp',
+    'tests/unit/test_tuner.cpp',
+    'tests/unit/test_options.cpp',
+    'tests/unit/test_output.cpp',
+    'tests/unit/test_spsa.cpp',
+    dependencies: [meltune_dep, catch2_dep])
+  test('unit', unit_tests, timeout: 600, args: ['--reporter', 'console', '--durations', 'yes'])
+
+  test('tunable', executable('meltune-tunable-test', 'tests/unit/test_tunable.cpp',
+    dependencies: [meltune_dep, catch2_dep]))
+  test('tunable-spsa', executable('meltune-tunable-test-spsa', 'tests/unit/test_tunable.cpp',
+    dependencies: [meltune_dep, catch2_dep], cpp_args: ['-DMELTUNE_SPSA']))
+
+  test('spsa-sim', spsa_sim, args: ['--quick'], timeout: 300)
+
+  make_testdata = executable('meltune-make-testdata', 'tests/cli/make_testdata.cpp',
+    dependencies: meltune_dep)
+  test('cli', find_program('sh'), args: [files('tests/cli/cli_test.sh'), meltune_exe, make_testdata], timeout: 300)
 endif

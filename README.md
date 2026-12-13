@@ -256,6 +256,16 @@ nix build
 
 Without a build system: `g++ -O3 -std=c++20 -pthread -Iinclude src/main.cpp -o meltune`.
 
+### Tests
+
+The tests need [Catch2](https://github.com/catchorg/Catch2) v3. Meson and CMake fetch it when it isn't installed, and the nix build takes it from nixpkgs. Engines that use meltune as a subproject don't build the tests and never need Catch2.
+
+* `tests/unit`: the unit tests (`meltune-unit-tests`, run a part with eg. `meltune-unit-tests "[autostop]"`). Synthetic data sets with known values check that tuning finds them (linear terms, groups, complexity, every optimizer), the gradients against numerical derivatives, the file format including old and broken files, the thread pool, auto stop and overfitting, the options, the output and SPSA.
+* `tests/cli`: the `meltune` binary end to end, including `meltune spsa` against a fake engine and a fake fastchess.
+* `tests/spsa_sim.cpp`: compares the SPSA methods on simulated engines (`--quick` runs as a test, `--grid` sweeps the adam settings).
+
+CI runs everything on every pull request and push to main: meson with gcc and clang (warnings are errors), address, undefined behaviour and thread sanitizers, CMake and nix.
+
 ## Options
 
 ```
@@ -345,4 +355,4 @@ Files with the older `MELTUNE1` magic (no groups, no complexity) still load.
 
 ## Library
 
-`#include "meltune/meltune.h"` for everything. `meltune::Tuner` runs the training loop and reports to an `meltune::Observer` (`Dashboard`, `JsonlLogger` or your own). See `src/main.cpp` for the standalone binary and `tests/selftest.cpp` for a minimal example that tunes a synthetic evaluation.
+`#include "meltune/meltune.h"` for everything. `meltune::Tuner` runs the training loop and reports to an `meltune::Observer` (`Dashboard`, `JsonlLogger` or your own). See `src/main.cpp` for the standalone binary and `tests/unit/test_tuner.cpp` for examples that tune synthetic evaluations.
