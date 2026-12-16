@@ -1,5 +1,5 @@
 #!/bin/sh
-# command line tests for the meltune binary: cli_test.sh <meltune> <make_testdata>
+# command line tests for the meltune binary: cli_test.sh <meltune> <make_testdata> <fake_engine>
 # posix sh only - also runs in the nix build sandbox
 
 set -u
@@ -7,6 +7,7 @@ set -u
 absolute() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 meltune=$(absolute "$1")
 make_testdata=$(absolute "$2")
+fake_engine=$(absolute "$3")
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cd "$dir" || exit 1
@@ -49,6 +50,17 @@ expect "missing file" 1 "could not open" -- "$meltune" info missing.mlt
 printf 'not a dataset' > junk.mlt
 expect "not a dataset" 1 "not a meltune dataset" -- "$meltune" info junk.mlt
 
+# tuning through an engine that answers 'meltune export'
+expect "engine info" 0 "trace check" -- "$meltune" info --engine "$fake_engine"
+expect "engine tune with the default book" 0 "best epoch" -- "$meltune" tune --engine "$fake_engine" --epochs 2 --plain
+grep -q "^// tuned with K 1.0000" fake-tuned.h && pass "the engine's source file and default args are used" || fail "the engine's source file and default args are used"
+expect "engine tune with a book, output and kept traces" 0 "best epoch" -- "$meltune" tune --engine "$fake_engine" fake-book.txt --epochs 2 --plain --k 2 --output other.h --traces kept.mlt
+grep -q "^// tuned with K 2.0000" other.h && pass "the command line wins over the engine's defaults" || fail "the command line wins over the engine's defaults"
+[ -s kept.mlt ] && [ -s kept.mlt.engine ] && pass "--traces keeps the traces" || fail "--traces keeps the traces"
+expect "the kept traces tune again" 0 "best epoch" -- "$meltune" tune kept.mlt --epochs 1 --plain --k 1
+expect "engine with a missing book" 1 "could not trace" -- "$meltune" tune --engine "$fake_engine" missing.txt --plain
+expect "engine tune checks options first" 1 "unknown" -- "$meltune" tune --engine "$fake_engine" --frobnicate 3
+
 # spsa against a fake engine and a fake fastchess
 cat > engine.sh <<'ENGINE'
 #!/bin/sh
@@ -79,6 +91,8 @@ else
 fi
 FASTCHESS
 chmod +x engine.sh fastchess.sh
+
+expect "engine without the command" 1 "didn't answer" -- "$meltune" tune --engine ./engine.sh --plain
 
 expect "spsa help" 0 "fastchess" -- "$meltune" spsa --help
 expect "spsa runs" 0 "" -- "$meltune" spsa --engine ./engine.sh --fastchess ./fastchess.sh --iterations 20 --plain --concurrency 2

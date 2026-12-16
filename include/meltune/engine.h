@@ -17,7 +17,7 @@
  *           .trace = [](const meltune::BookLine& line, meltune::PositionSink& sink) { ... },
  *           .output = "src/tuned_terms.h",
  *           .header = { .prologue = "...", .epilogue = "..." },
- *           .defaults = [](meltune::Options& o) { o.config.K = 3.0; },
+ *           .defaultArgs = { "--k", "3" },
  *       };
  *       return meltune::runTuner(tuner, argc, argv);
  *   }
@@ -51,15 +51,17 @@
 namespace meltune {
 
 struct EngineTuner {
-    std::string name = "tuner";                /* the binary's name in the usage text */
-    std::string title = "meltune";             /* dashboard title */
-    std::string defaultBook {};                 /* used when no book is given */
-    std::function<Layout()> layout {};          /* the engine's terms with the values it uses now */
-    TraceFunction trace {};                     /* traces one position - called from several threads */
-    std::string output {};                      /* source file with the tuned values (empty = only json) */
-    HeaderFormat header {};                     /* how the output looks */
-    std::function<void(Options&)> defaults {};  /* engine defaults, applied before the command line (eg. a fixed K) */
-    std::string notes {};                       /* extra lines for the help text */
+    std::string name = "tuner"; /* the binary's name in the usage text */
+    std::string title = "meltune"; /* dashboard title */
+    std::string defaultBook {}; /* used when no book is given */
+    std::function<Layout()> layout {}; /* the engine's terms with the values it uses now */
+    TraceFunction trace {}; /* traces one position - called from several threads */
+    std::string output {}; /* source file with the tuned values (empty = only json) */
+    HeaderFormat header {}; /* how the output looks */
+    std::function<void(Options&)> defaults {}; /* engine defaults, applied before the command line (eg. a fixed K) */
+    std::vector<std::string> defaultArgs {}; /* engine defaults as arguments (eg. { "--k", "3" }) - unlike defaults,
+                                              * these also reach 'meltune tune --engine' (see meltune/uci.h) */
+    std::string notes {}; /* extra lines for the help text */
 };
 
 namespace detail {
@@ -245,6 +247,10 @@ inline int runTuner(const EngineTuner& engine, int argc, char** argv)
         Options options;
         if (engine.defaults) {
             engine.defaults(options);
+        }
+
+        for (const auto& arg : parseOptions(engine.defaultArgs, options)) {
+            throw std::invalid_argument("unknown default argument " + arg);
         }
 
         auto rest = parseOptions(args, options);

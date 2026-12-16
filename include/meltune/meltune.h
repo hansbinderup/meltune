@@ -16,3 +16,4 @@
 #include "meltune/trace.h"
 #include "meltune/tunable.h"
 #include "meltune/tuner.h"
+#include "meltune/uci.h"
