@@ -1,51 +1,87 @@
-name: release
+name: Create Release
 
-# push a version tag to release: git tag v0.2.0 && git push origin v0.2.0
-# the tag must match the version in meson.build and CMakeLists.txt (the flake reads it from meson.build).
+# run it from the actions tab with the version - it creates the tag and the release.
+# the version must match meson.build and CMakeLists.txt (the flake reads it from meson.build).
 # engines then pin the release in their flake: inputs.meltune.url = "github:hansbinderup/meltune/v0.2.0"
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version of the release (without the v)'
+        default: '0.2.0'
+        required: true
+        type: string
+      pre_release:
+        type: boolean
+        default: false
+        description: 'Is the release a pre-release?'
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  create_release:
+    name: Create Release
     runs-on: ubuntu-24.04
+    env:
+      # pass inputs through env - never expand them directly in scripts
+      VERSION: ${{ github.event.inputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: the tag matches the version
+      - name: Check if tag exists
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          if git ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+            echo "Tag v$VERSION already exists!"
+            exit 1
+          fi
+
+      - name: Check the version
+        run: |
           meson=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
           cmake=$(sed -n 's/^project(meltune VERSION \([^ ]*\) .*/\1/p' CMakeLists.txt)
-          echo "tag $tag | meson.build $meson | CMakeLists.txt $cmake"
-          [ "$tag" = "$meson" ] && [ "$tag" = "$cmake" ]
+          echo "release $VERSION | meson.build $meson | CMakeLists.txt $cmake"
+          if [ "$VERSION" != "$meson" ] || [ "$VERSION" != "$cmake" ]; then
+            echo "Bump the version in meson.build and CMakeLists.txt to $VERSION first"
+            exit 1
+          fi
 
       - uses: cachix/install-nix-action@v31
 
-      - name: build and test with nix
+      - name: Build and test with nix
         run: nix flake check -L && nix build -L
 
-      - name: the binary runs
+      - name: The binary runs
         run: ./result/bin/meltune --help | grep -q "meltune spsa"
 
-      - name: create the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Release notes
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "meltune $GITHUB_REF_NAME" --generate-notes --notes "$(cat <<NOTES
-          Use it from a flake:
+          {
+            echo "Use it from a flake:"
+            echo
+            echo '```nix'
+            echo "inputs.meltune.url = \"github:hansbinderup/meltune/v$VERSION\";"
+            echo 'inputs.meltune.inputs.nixpkgs.follows = "nixpkgs";'
+            echo '# packages: meltune.packages.${system}.default'
+            echo '```'
+            echo
+            echo "or run it directly: \`nix run github:hansbinderup/meltune/v$VERSION -- --help\`"
+          } > notes.md
 
-          \`\`\`nix
-          inputs.meltune.url = "github:hansbinderup/meltune/$GITHUB_REF_NAME";
-          inputs.meltune.inputs.nixpkgs.follows = "nixpkgs";
-          # packages: meltune.packages.\${system}.default
-          \`\`\`
+      - name: Upload release
+        id: upload
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: "meltune-v${{ env.VERSION }}"
+          body_path: notes.md
+          generate_release_notes: true
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ github.event.inputs.pre_release }}
 
-          or run it directly: \`nix run github:hansbinderup/meltune/$GITHUB_REF_NAME -- --help\`
-          NOTES
-          )"
+      - name: Summary
+        run: echo "# Release can be found at [v$VERSION](${{ steps.upload.outputs.url }})" >> "$GITHUB_STEP_SUMMARY"
