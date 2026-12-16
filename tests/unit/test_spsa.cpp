@@ -258,6 +258,47 @@ TEST_CASE("reading fastchess results", "[spsa][fastchess]")
     CHECK_FALSE(spsa_command::parseMatchOutput("error: engine crashed\n"));
 }
 
+TEST_CASE("perturbations can be made for a later step", "[spsa]")
+{
+    spsa::Optimizer opt(twoParameters(), spsa::Config {});
+
+    /* the current step is the same as nextPerturbations */
+    const auto now = opt.nextPerturbations();
+    const auto same = opt.perturbationsFor(opt.iteration());
+    REQUIRE(now.size() == same.size());
+    for (size_t j = 0; j < now.size(); j++) {
+        CHECK(now[j].delta == same[j].delta);
+        CHECK(now[j].plus == same[j].plus);
+    }
+
+    /* a later step is seeded and sized by its own iteration */
+    const auto later = opt.perturbationsFor(5);
+    opt.setIteration(5);
+    const auto expected = opt.nextPerturbations();
+    for (size_t j = 0; j < later.size(); j++) {
+        CHECK(later[j].delta == expected[j].delta);
+        CHECK(later[j].c == expected[j].c);
+    }
+}
+
+TEST_CASE("the fastchess command can play a single game with either side first", "[spsa][fastchess]")
+{
+    using spsa_command::Games;
+    spsa_command::Options o;
+    o.config.pairs = 8;
+    spsa::Perturbation pert { .delta = { 1, -1 }, .plus = { 90.0, 0.65 }, .minus = { 70.0, 0.85 }, .c = { 10.0, 0.1 } };
+
+    const auto plusWhite = spsa_command::fastchessCommand(o, pert, twoParameters(), "", 1, 1, Games::PlusWhite);
+    CHECK(plusWhite.find("-rounds 1 -games 1 -concurrency 1") != std::string::npos);
+    CHECK(plusWhite.find("-repeat") == std::string::npos);
+    CHECK(plusWhite.find("name=plus") < plusWhite.find("name=minus"));
+
+    const auto minusWhite = spsa_command::fastchessCommand(o, pert, twoParameters(), "", 1, 1, Games::MinusWhite);
+    CHECK(minusWhite.find("name=minus") < minusWhite.find("name=plus"));
+
+    CHECK(spsa_command::fastchessCommand(o, pert, twoParameters(), "", 2, 1).find("-rounds 8 -games 2 -repeat") != std::string::npos);
+}
+
 TEST_CASE("the fastchess command", "[spsa][fastchess]")
 {
     spsa_command::Options o;
