@@ -1,0 +1,87 @@
+name: Create Release
+
+# run it from the actions tab with the version - it creates the tag and the release.
+# the version must match meson.build and CMakeLists.txt (the flake reads it from meson.build).
+# engines then pin the release in their flake: inputs.meltune.url = "github:hansbinderup/meltune/v0.2.0"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version of the release (without the v)'
+        default: '0.2.0'
+        required: true
+        type: string
+      pre_release:
+        type: boolean
+        default: false
+        description: 'Is the release a pre-release?'
+
+permissions:
+  contents: write
+
+jobs:
+  create_release:
+    name: Create Release
+    runs-on: ubuntu-24.04
+    env:
+      # pass inputs through env - never expand them directly in scripts
+      VERSION: ${{ github.event.inputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check if tag exists
+        run: |
+          if git ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+            echo "Tag v$VERSION already exists!"
+            exit 1
+          fi
+
+      - name: Check the version
+        run: |
+          meson=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
+          cmake=$(sed -n 's/^project(meltune VERSION \([^ ]*\) .*/\1/p' CMakeLists.txt)
+          echo "release $VERSION | meson.build $meson | CMakeLists.txt $cmake"
+          if [ "$VERSION" != "$meson" ] || [ "$VERSION" != "$cmake" ]; then
+            echo "Bump the version in meson.build and CMakeLists.txt to $VERSION first"
+            exit 1
+          fi
+
+      - uses: cachix/install-nix-action@v31
+
+      - name: Build and test with nix
+        run: nix flake check -L && nix build -L
+
+      - name: The binary runs
+        run: ./result/bin/meltune --help | grep -q "meltune spsa"
+
+      - name: Release notes
+        run: |
+          {
+            echo "Use it from a flake:"
+            echo
+            echo '```nix'
+            echo "inputs.meltune.url = \"github:hansbinderup/meltune/v$VERSION\";"
+            echo 'inputs.meltune.inputs.nixpkgs.follows = "nixpkgs";'
+            echo '# packages: meltune.packages.${system}.default'
+            echo '```'
+            echo
+            echo "or run it directly: \`nix run github:hansbinderup/meltune/v$VERSION -- --help\`"
+          } > notes.md
+
+      - name: Upload release
+        id: upload
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: "meltune-v${{ env.VERSION }}"
+          body_path: notes.md
+          generate_release_notes: true
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ github.event.inputs.pre_release }}
+
+      - name: Summary
+        run: echo "# Release can be found at [v$VERSION](${{ steps.upload.outputs.url }})" >> "$GITHUB_STEP_SUMMARY"
