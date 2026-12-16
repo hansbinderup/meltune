@@ -10,11 +10,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -152,9 +154,16 @@ inline std::optional<spsa::Outcome> parseMatchOutput(const std::string& output)
     return outcome;
 }
 
+/* how a fastchess command plays a perturbation */
+enum class Games {
+    Pairs, /* o.config.pairs game pairs, the same opening with the colours swapped */
+    PlusWhite, /* a single game, plus moves first */
+    MinusWhite, /* a single game, minus moves first - the result is still the plus side's */
+};
+
 /* the fastchess command that plays the game pairs of one perturbation (plus vs minus) */
 inline std::string fastchessCommand(const Options& o, const spsa::Perturbation& pert, const std::vector<spsa::Parameter>& params,
-    const std::string& book, size_t concurrency, uint64_t seed)
+    const std::string& book, size_t concurrency, uint64_t seed, Games games = Games::Pairs)
 {
     const auto engineArgs = [&](const char* name, const std::vector<double>& values) {
         std::string args = std::format(" -engine cmd={} name={}", quote(o.engine), name);
@@ -165,7 +174,12 @@ inline std::string fastchessCommand(const Options& o, const spsa::Perturbation& 
         return args;
     };
 
-    std::string cmd = quote(o.fastchess) + engineArgs("plus", pert.plus) + engineArgs("minus", pert.minus);
+    std::string cmd = quote(o.fastchess);
+    if (games == Games::MinusWhite) {
+        cmd += engineArgs("minus", pert.minus) + engineArgs("plus", pert.plus);
+    } else {
+        cmd += engineArgs("plus", pert.plus) + engineArgs("minus", pert.minus);
+    }
     cmd += " -each tc=" + quote(o.tc);
     for (const auto& option : o.options) {
         cmd += " " + quote("option." + option);
@@ -179,7 +193,11 @@ inline std::string fastchessCommand(const Options& o, const spsa::Perturbation& 
         cmd += " -variant fischerandom";
     }
 
-    cmd += std::format(" -rounds {} -games 2 -repeat -concurrency {} -recover", o.config.pairs, concurrency);
+    if (games == Games::Pairs) {
+        cmd += std::format(" -rounds {} -games 2 -repeat -concurrency {} -recover", o.config.pairs, concurrency);
+    } else {
+        cmd += std::format(" -rounds 1 -games 1 -concurrency {} -recover", concurrency);
+    }
     if (!o.fastchessArgs.empty()) {
         cmd += " " + o.fastchessArgs;
     }
@@ -189,9 +207,9 @@ inline std::string fastchessCommand(const Options& o, const spsa::Perturbation& 
 
 /* plays the game pairs of one perturbation with fastchess and returns the result of the plus side */
 inline std::optional<spsa::Outcome> playMatch(const Options& o, const spsa::Perturbation& pert, const std::vector<spsa::Parameter>& params,
-    const std::string& book, size_t concurrency, uint64_t seed, std::string& log)
+    const std::string& book, size_t concurrency, uint64_t seed, std::string& log, Games games = Games::Pairs)
 {
-    const std::string cmd = fastchessCommand(o, pert, params, book, concurrency, seed);
+    const std::string cmd = fastchessCommand(o, pert, params, book, concurrency, seed, games);
     const auto output = run(cmd);
     if (!output) {
         log = "could not run fastchess: " + cmd;
@@ -450,51 +468,168 @@ inline int runSpsa(const std::vector<std::string>& args)
         std::printf("\x1b[?25l");
     }
 
-    const size_t perStep = o.config.perturbations;
-    const size_t concurrencyPerMatch = std::max<size_t>(1, o.concurrency / perStep);
+    /* every game is its own job - the two games of a pair share the opening with the colours swapped -
+     * and the jobs of the next step are queued as soon as the current step's are handed out, so no
+     * thread waits for the slowest game of a pair or a step. The next step's perturbations are then
+     * made before the current step is applied, which delays every update by at most one step */
+    const size_t slots = o.concurrency;
+
+    /* an epd book is read once - every job gets its opening in a file of its own, so fastchess
+     * doesn't read the whole book for every game pair */
+    std::vector<std::string> openings;
+    if (book.ends_with(".epd")) {
+        std::ifstream f(book);
+        for (std::string line; std::getline(f, line);) {
+            if (!line.empty() && line != "\r") {
+                openings.push_back(line);
+            }
+        }
+        if (openings.empty()) {
+            throw std::runtime_error("no openings in " + book);
+        }
+    }
+
+    struct Job {
+        size_t step;
+        size_t perturbation;
+        uint64_t seed; /* the same for both games of a pair, so they get the same opening */
+        bool plusWhite;
+    };
+    struct Step {
+        std::vector<spsa::Perturbation> perturbations;
+        std::vector<spsa::Outcome> outcomes;
+        size_t remaining;
+    };
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<Job> queue;
+    std::map<size_t, Step> steps;
+    size_t nextStep = opt.iteration();
+    size_t running = 0;
     size_t gamesPlayed = 0;
+    bool stop = false;
+    std::string failure;
     const auto start = std::chrono::steady_clock::now();
+
+    /* queues the jobs of the next step - called with the mutex held */
+    const auto queueStep = [&] {
+        Step step;
+        step.perturbations = opt.perturbationsFor(nextStep);
+        step.outcomes.resize(step.perturbations.size());
+        step.remaining = step.perturbations.size() * o.config.pairs * 2;
+        for (size_t j = 0; j < step.perturbations.size(); j++) {
+            for (size_t k = 0; k < o.config.pairs; k++) {
+                const uint64_t seed = o.config.seed + nextStep * 100000 + j * 1000 + k;
+                queue.push_back({ nextStep, j, seed, true });
+                queue.push_back({ nextStep, j, seed, false });
+            }
+        }
+        steps.emplace(nextStep++, std::move(step));
+    };
 
     dashboard.update(opt, 0, 0.0, {}, 0);
 
-    while (opt.iteration() < o.config.iterations) {
-        const auto perturbations = opt.nextPerturbations();
-        std::vector<std::optional<spsa::Outcome>> outcomes(perturbations.size());
-        std::vector<std::string> logs(perturbations.size());
-        std::atomic<size_t> running = perturbations.size();
+    {
+        std::vector<std::jthread> workers;
+        for (size_t w = 0; w < slots; w++) {
+            workers.emplace_back([&, w] {
+                const auto openingFile = (std::filesystem::temp_directory_path()
+                    / std::format("meltune-spsa-{}-{}.epd", getpid(), w))
+                                             .string();
+
+                while (true) {
+                    Job job;
+                    spsa::Perturbation pert;
+                    {
+                        std::unique_lock lock(mutex);
+                        wake.wait(lock, [&] { return stop || !queue.empty(); });
+                        if (stop) {
+                            break;
+                        }
+                        job = queue.front();
+                        queue.pop_front();
+                        pert = steps.at(job.step).perturbations[job.perturbation];
+                        running++;
+
+                        /* keep the queue filled with the next step, unless that's past the end */
+                        if (queue.empty() && nextStep < o.config.iterations) {
+                            queueStep();
+                            wake.notify_all();
+                        }
+                    }
+
+                    std::string jobBook = book;
+                    if (!openings.empty()) {
+                        jobBook = openingFile;
+                        std::ofstream(openingFile, std::ios::trunc) << openings[job.seed * 0x9e3779b97f4a7c15ull % openings.size()] << "\n";
+                    }
+
+                    std::string log;
+                    auto outcome = playMatch(o, pert, params, jobBook, 1, job.seed, log, job.plusWhite ? Games::PlusWhite : Games::MinusWhite);
+                    if (outcome && !job.plusWhite) {
+                        std::swap(outcome->wins, outcome->losses); /* fastchess reports the first engine's result */
+                    }
+
+                    std::scoped_lock lock(mutex);
+                    running--;
+                    if (!outcome) {
+                        failure = log;
+                        stop = true;
+                        wake.notify_all();
+                        break;
+                    }
+
+                    auto& step = steps.at(job.step);
+                    auto& total = step.outcomes[job.perturbation];
+                    total.wins += outcome->wins;
+                    total.losses += outcome->losses;
+                    total.draws += outcome->draws;
+                    gamesPlayed += outcome->games();
+                    step.remaining--;
+
+                    /* steps are applied in order, as soon as all their game pairs are in */
+                    while (!steps.empty() && steps.begin()->first == opt.iteration() && steps.begin()->second.remaining == 0) {
+                        const auto done = std::move(steps.begin()->second);
+                        steps.erase(steps.begin());
+                        opt.update(done.perturbations, done.outcomes);
+
+                        writeFile(o.state, opt.serialize());
+                        writeFile(o.out, spsa::toOpenBenchInput(opt.parameters()));
+
+                        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                        dashboard.update(opt, gamesPlayed, static_cast<double>(gamesPlayed) / seconds, done.outcomes, running);
+                    }
+
+                    if (opt.iteration() >= o.config.iterations) {
+                        stop = true;
+                        wake.notify_all();
+                        break;
+                    }
+                }
+
+                std::error_code ec;
+                std::filesystem::remove(openingFile, ec);
+            });
+        }
 
         {
-            std::vector<std::jthread> matches;
-            for (size_t j = 0; j < perturbations.size(); j++) {
-                matches.emplace_back([&, j] {
-                    const uint64_t seed = o.config.seed + opt.iteration() * 1000 + j;
-                    outcomes[j] = playMatch(o, perturbations[j], params, book, concurrencyPerMatch, seed, logs[j]);
-                    running--;
-                });
+            std::scoped_lock lock(mutex);
+            if (opt.iteration() < o.config.iterations) {
+                queueStep();
+            } else {
+                stop = true;
             }
         }
+        wake.notify_all();
+    }
 
-        std::vector<spsa::Outcome> results;
-        for (size_t j = 0; j < outcomes.size(); j++) {
-            if (!outcomes[j]) {
-                if (live) {
-                    std::printf("\x1b[?25h");
-                }
-                std::fprintf(stderr, "\nfastchess failed:\n%s\n", logs[j].c_str());
-                return 1;
-            }
-            results.push_back(*outcomes[j]);
-            gamesPlayed += outcomes[j]->games();
+    if (!failure.empty()) {
+        if (live) {
+            std::printf("\x1b[?25h");
         }
-
-        opt.update(perturbations, results);
-
-        writeFile(o.state, opt.serialize());
-        auto current = opt.parameters();
-        writeFile(o.out, spsa::toOpenBenchInput(current));
-
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        dashboard.update(opt, gamesPlayed, static_cast<double>(gamesPlayed) / seconds, results, 0);
+        std::fprintf(stderr, "\nfastchess failed:\n%s\n", failure.c_str());
+        return 1;
     }
 
     if (live) {
