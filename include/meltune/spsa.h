@@ -208,25 +208,38 @@ public:
     /* perturbation size of a parameter at the current iteration (openbench schedule) */
     double c(size_t i) const
     {
+        return c(i, m_iteration);
+    }
+
+    /* perturbation size of a parameter at the given iteration (openbench schedule) */
+    double c(size_t i, size_t iteration) const
+    {
         const double N = static_cast<double>(m_config.iterations);
-        const double k = static_cast<double>(m_iteration);
+        const double k = static_cast<double>(iteration);
         return m_params[i].cEnd * std::pow(N, m_config.gamma) / std::pow(k + 1.0, m_config.gamma);
     }
 
     /* the perturbations to play for the next step */
     std::vector<Perturbation> nextPerturbations()
     {
+        return perturbationsFor(m_iteration);
+    }
+
+    /* the perturbations of the given step around the current values - a step can be started before the
+     * steps in front of it have been applied, so their games can be played while those finish */
+    std::vector<Perturbation> perturbationsFor(size_t iteration)
+    {
         std::vector<Perturbation> out(m_config.method == Method::OpenBench ? 1 : m_config.perturbations);
         std::bernoulli_distribution coin(0.5);
 
         /* seeded by the iteration, so a resumed tuning plays the same perturbations */
-        m_rng.seed(m_config.seed ^ (0x9e3779b97f4a7c15ull * (m_iteration + 1)));
+        m_rng.seed(m_config.seed ^ (0x9e3779b97f4a7c15ull * (iteration + 1)));
 
         for (auto& pert : out) {
             for (size_t i = 0; i < m_params.size(); i++) {
                 const auto& p = m_params[i];
                 const int8_t d = coin(m_rng) ? 1 : -1;
-                const double ci = c(i);
+                const double ci = c(i, iteration);
                 pert.delta.push_back(d);
                 pert.c.push_back(ci);
                 pert.plus.push_back(clampValue(p, p.value + ci * d));
