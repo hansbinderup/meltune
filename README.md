@@ -87,7 +87,7 @@ int main(int argc, char** argv)
             .entry = "S({mg}, {eg}), ",                    // one entry per value; the defaults write one line per table
             .epilogue = "}};\n",
         },
-        .defaults = [](meltune::Options& options) { options.config.K = 3.0; }, // engine defaults, before the command line
+        .defaultArgs = { "--k", "3" }, // engine defaults, before the command line
     };
 
     return meltune::runTuner(tuner, argc, argv);
@@ -112,6 +112,26 @@ my-tuner info [book|data.mlt]        data set summary, trace check and fitted K
 The result and score come from the book, `sink.add` takes the rest. Books are read in blocks and traced on all threads, and the positions keep the book's order, so the data is identical for any thread count. The trace function is called from several threads at once: keep the trace and anything else the evaluation changes per thread (`thread_local`, or one evaluator object per thread).
 
 The source file is a set of templates: `prologue` and `epilogue` (with `{date}`, `{time}`, `{k}`, `{epoch}`, `{train_loss}`, `{validation_loss}`, `{lr}`, `{positions}`), `tableBegin` / `tableEnd` (`{name}`, `{size}`) and `entry` (`{name}`, `{index}`, `{mg}`, `{eg}`), plus `entriesPerLine` and `decimals`. `{{` and `}}` are literal braces. `--output FILE` writes it somewhere else.
+
+### 3a. Or tune through the engine itself
+
+Instead of a tuner binary, the engine's tracing build can answer one extra command in its UCI loop, and the `meltune` binary does the rest. It is the same `EngineTuner` as above:
+
+```cpp
+#include "meltune/uci.h"
+
+// in the uci loop, tracing builds only
+if (meltune::handleUciCommand(line, s_tuner)) {
+    continue;
+}
+```
+
+```
+meltune tune --engine ./my-engine-tracing [book] [options]
+meltune info --engine ./my-engine-tracing [book]
+```
+
+`meltune tune` sends `meltune export [book] <out.mlt>`. The engine traces the book (or its `defaultBook`) on all cores into the file and answers `meltune exported <positions>`. Next to it, it writes `out.mlt.engine` with its source file, template and `defaultArgs`, so the binary writes the same source file as `runTuner` would. Use `defaultArgs` rather than `defaults` for engine defaults, since a function can't be sent to the binary. The command line still wins over them. `--output FILE` writes the source file somewhere else, and `--traces FILE` keeps the traces so they can be tuned again with `meltune tune FILE`.
 
 ### 3b. Or only export the traces
 
@@ -428,4 +448,4 @@ Files with the older `MELTUNE1` magic (no groups, no complexity) still load.
 
 ## Library
 
-`#include "meltune/meltune.h"` for everything. `meltune::runTuner` (`meltune/engine.h`) is the complete engine tuner. Underneath, `meltune::traceBook` reads and traces books, `meltune::Tuner` runs the training loop and reports to an `meltune::Observer` (`Dashboard`, `JsonlLogger` or your own). See `src/main.cpp` for the standalone binary and `tests/unit/test_tuner.cpp` for examples that tune synthetic evaluations.
+`#include "meltune/meltune.h"` for everything. `meltune::runTuner` (`meltune/engine.h`) is the complete engine tuner, and `meltune::handleUciCommand` (`meltune/uci.h`) lets the `meltune` binary tune through the engine. Underneath, `meltune::traceBook` reads and traces books, `meltune::Tuner` runs the training loop and reports to an `meltune::Observer` (`Dashboard`, `JsonlLogger` or your own). See `src/main.cpp` for the standalone binary and `tests/unit/test_tuner.cpp` for examples that tune synthetic evaluations.

@@ -48,6 +48,7 @@ if not meson.is_subproject()
     'tests/unit/test_book.cpp',
     'tests/unit/test_header.cpp',
     'tests/unit/test_engine.cpp',
+    'tests/unit/test_uci.cpp',
     dependencies: [meltune_dep, catch2_dep])
   test('unit', unit_tests, timeout: 600, args: ['--reporter', 'console', '--durations', 'yes'])
 
@@ -60,5 +61,8 @@ if not meson.is_subproject()
 
   make_testdata = executable('meltune-make-testdata', 'tests/cli/make_testdata.cpp',
     dependencies: meltune_dep)
-  test('cli', find_program('sh'), args: [files('tests/cli/cli_test.sh'), meltune_exe, make_testdata], timeout: 300)
+  # the fake engine shares the unit tests' helpers, which include catch2's headers
+  fake_engine = executable('meltune-fake-engine', 'tests/cli/fake_engine.cpp',
+    dependencies: [meltune_dep, catch2_dep.partial_dependency(compile_args: true, includes: true)])
+  test('cli', find_program('sh'), args: [files('tests/cli/cli_test.sh'), meltune_exe, make_testdata, fake_engine], timeout: 300)
 endif
