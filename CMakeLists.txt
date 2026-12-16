@@ -50,7 +50,8 @@ if(MELTUNE_BUILD_TOOLS)
       tests/unit/test_spsa.cpp
       tests/unit/test_book.cpp
       tests/unit/test_header.cpp
-      tests/unit/test_engine.cpp)
+      tests/unit/test_engine.cpp
+      tests/unit/test_uci.cpp)
     target_link_libraries(meltune-unit-tests PRIVATE meltune Catch2::Catch2WithMain)
     add_test(NAME unit COMMAND meltune-unit-tests)
 
@@ -67,7 +68,11 @@ if(MELTUNE_BUILD_TOOLS)
 
     add_executable(meltune-make-testdata tests/cli/make_testdata.cpp)
     target_link_libraries(meltune-make-testdata PRIVATE meltune)
-    add_test(NAME cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_test.sh $<TARGET_FILE:meltune-cli> $<TARGET_FILE:meltune-make-testdata>)
+    # the fake engine shares the unit tests' helpers, which include catch2's headers
+    add_executable(meltune-fake-engine tests/cli/fake_engine.cpp)
+    target_link_libraries(meltune-fake-engine PRIVATE meltune Catch2::Catch2)
+    add_test(NAME cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_test.sh $<TARGET_FILE:meltune-cli> $<TARGET_FILE:meltune-make-testdata>
+      $<TARGET_FILE:meltune-fake-engine>)
   endif()
 
   install(TARGETS meltune-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
