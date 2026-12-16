@@ -10,7 +10,8 @@
     let
       mkMeltune = pkgs: pkgs.stdenv.mkDerivation {
         pname = "meltune";
-        version = "0.1.0";
+        # the single version: meson.build (release tags must match it)
+        version = builtins.head (builtins.match "project\\('meltune', 'cpp',[[:space:]]+version: '([^']+)'.*" (builtins.readFile ./meson.build));
         src = self;
 
         nativeBuildInputs = [ pkgs.meson pkgs.ninja pkgs.pkg-config ];

@@ -289,7 +289,8 @@ meltune is header only, so any of these works.
 
 ```nix
 {
-  inputs.meltune.url = "github:hansbinderup/meltune";
+  inputs.meltune.url = "github:hansbinderup/meltune/v0.2.0"; # a release tag
+  inputs.meltune.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs = { self, nixpkgs, meltune, ... }:
     let pkgs = nixpkgs.legacyPackages.x86_64-linux; in {
@@ -302,6 +303,10 @@ meltune is header only, so any of these works.
 ```
 
 `nix run github:hansbinderup/meltune -- tune traces.mlt` runs the tuner without installing anything. `overlays.default` adds `pkgs.meltune` for engines that compose their own nixpkgs.
+
+Pin a release tag, and use the same tag for the headers in the engine's build (eg. the `revision` of a meson wrap), so the engine's `meltune export` and the binary speak the same version.
+
+**Releases:** bump the version in `meson.build` and `CMakeLists.txt` (the flake reads it from `meson.build`), then push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`. The release workflow checks the versions, builds and tests with nix, and creates the GitHub release.
 
 ### Meson
 

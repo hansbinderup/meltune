@@ -1,0 +1,51 @@
+name: release
+
+# push a version tag to release: git tag v0.2.0 && git push origin v0.2.0
+# the tag must match the version in meson.build and CMakeLists.txt (the flake reads it from meson.build).
+# engines then pin the release in their flake: inputs.meltune.url = "github:hansbinderup/meltune/v0.2.0"
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: the tag matches the version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          meson=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
+          cmake=$(sed -n 's/^project(meltune VERSION \([^ ]*\) .*/\1/p' CMakeLists.txt)
+          echo "tag $tag | meson.build $meson | CMakeLists.txt $cmake"
+          [ "$tag" = "$meson" ] && [ "$tag" = "$cmake" ]
+
+      - uses: cachix/install-nix-action@v31
+
+      - name: build and test with nix
+        run: nix flake check -L && nix build -L
+
+      - name: the binary runs
+        run: ./result/bin/meltune --help | grep -q "meltune spsa"
+
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "meltune $GITHUB_REF_NAME" --generate-notes --notes "$(cat <<NOTES
+          Use it from a flake:
+
+          \`\`\`nix
+          inputs.meltune.url = "github:hansbinderup/meltune/$GITHUB_REF_NAME";
+          inputs.meltune.inputs.nixpkgs.follows = "nixpkgs";
+          # packages: meltune.packages.\${system}.default
+          \`\`\`
+
+          or run it directly: \`nix run github:hansbinderup/meltune/$GITHUB_REF_NAME -- --help\`
+          NOTES
+          )"
