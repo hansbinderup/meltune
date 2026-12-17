@@ -237,7 +237,7 @@ meltune spsa --engine ./my-engine-spsa --params params.txt --tc 8+0.08 --book 8m
 * **Parameters** come from an OpenBench SPSA input file (`name, int, value, min, max, c_end, r_end`), or, without `--params`, from the engine's UCI spin options (except Hash, Threads etc.).
 * **Games** are played by [fastchess](https://github.com/Disservin/fastchess) (`--fastchess` if it's not on `PATH`). Each pair plays the same opening with the colours swapped, which cancels most of the opening luck.
 * **Scheduling:** every game is its own job on a free thread (the two games of a pair share the opening with the colours swapped), and the next step's games are queued while the current step finishes, so no thread waits for a pair's or a step's slowest game. Those games are perturbed around the values before the current step is applied, so each update is at most one step late. An EPD book is read once, not by fastchess for every pair.
-* **Resuming:** the state is saved after every step (`--state`, default `spsa-state.txt`) and an interrupted run continues from it. The current values are always in `--out` (default `spsa-values.txt`) in the OpenBench format.
+* **Pausing and resuming:** the state is saved after every step (`--state`, default `spsa-state.txt`) and running the same command again continues from it, so a tuning can be spread over several days. `ctrl-c` pauses: no new step is started, the games of the started steps are played to the end and applied, then meltune stops - no games are lost. A second `ctrl-c` stops at once (the games of the unfinished steps are dropped, the tuning continues from the last finished step). The current values are always in `--out` (default `spsa-values.txt`) in the OpenBench format.
 * **Chess960:** `--variant frc` plays all 960 starting positions (or `--book` with your own FRC openings). The engine must support `UCI_Chess960`.
 * **Live dashboard:** progress, games per second, the results of the last step, and every parameter's start value, current value and trajectory.
 
@@ -289,7 +289,7 @@ meltune is header only, so any of these works.
 
 ```nix
 {
-  inputs.meltune.url = "github:hansbinderup/meltune/v0.2.0"; # a release tag
+  inputs.meltune.url = "github:hansbinderup/meltune/v0.2.1"; # a release tag
   inputs.meltune.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs = { self, nixpkgs, meltune, ... }:

@@ -9,6 +9,7 @@
 #include "meltune/spsa.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -20,8 +21,11 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <set>
+#include <signal.h>
 #include <sstream>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -48,6 +52,8 @@ inline constexpr std::string_view s_help = R"(usage: meltune spsa --engine <path
   --fastchess PATH      fastchess binary (default: fastchess from PATH)
   --fastchess-args ARGS extra fastchess arguments for every match (eg. adjudication)
   --state FILE          state file - the tuning resumes from it if it exists (default spsa-state.txt)
+                        ctrl-c pauses: the started steps are finished and saved, then it stops.
+                        a second ctrl-c stops at once. run the same command again to continue
   --out FILE            current values in the OpenBench format (default spsa-values.txt)
   --plain               plain output instead of the live dashboard
 )";
@@ -78,21 +84,87 @@ inline std::string quote(const std::string& s)
     return out + "'";
 }
 
-/* runs a shell command and returns its output (stdout + stderr) */
+/* ctrl-c presses (SIGINT) - the first pauses the tuning, the second stops it at once. SIGTERM stops at once */
+inline std::atomic<int> s_interrupts { 0 };
+
+inline void onInterrupt(int)
+{
+    s_interrupts.fetch_add(1);
+}
+
+inline void onTerminate(int)
+{
+    s_interrupts.store(2);
+}
+
+/* the running commands (process group ids) - so they can be stopped at once on a second ctrl-c */
+inline std::mutex s_childrenMutex;
+inline std::set<pid_t> s_children;
+
+/* signals every running command (fastchess and its engines) */
+inline void signalChildren(int signal)
+{
+    std::scoped_lock lock(s_childrenMutex);
+    for (const pid_t child : s_children) {
+        kill(-child, signal);
+    }
+}
+
+/* runs a shell command and returns its output (stdout + stderr). the command runs in a process group of its own,
+ * so a ctrl-c in the terminal doesn't reach it - meltune decides what a ctrl-c does (see runSpsa) */
 inline std::optional<std::string> run(const std::string& command)
 {
-    std::FILE* pipe = popen((command + " 2>&1").c_str(), "r");
-    if (!pipe) {
+    int fds[2];
+    if (pipe(fds) != 0) {
         return std::nullopt;
     }
 
+    const std::string full = command + " 2>&1";
+    pid_t child;
+    {
+        /* registered before the child can start, so a stop never misses it */
+        std::scoped_lock lock(s_childrenMutex);
+        child = fork();
+        if (child == 0) {
+            setpgid(0, 0);
+            dup2(fds[1], STDOUT_FILENO);
+            close(fds[0]);
+            close(fds[1]);
+            execl("/bin/sh", "sh", "-c", full.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        if (child < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return std::nullopt;
+        }
+        setpgid(child, child); /* also from here, so the group exists before it's signalled */
+        s_children.insert(child);
+    }
+    close(fds[1]);
+
     std::string output;
     char buffer[4096];
-    while (const size_t n = std::fread(buffer, 1, sizeof(buffer), pipe)) {
-        output.append(buffer, n);
+    ssize_t n;
+    while ((n = read(fds[0], buffer, sizeof(buffer))) != 0) {
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        output.append(buffer, static_cast<size_t>(n));
+    }
+    close(fds[0]);
+
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    {
+        std::scoped_lock lock(s_childrenMutex);
+        s_children.erase(child);
     }
 
-    const int status = pclose(pipe);
     if (status != 0 && output.empty()) {
         return std::nullopt;
     }
@@ -278,6 +350,25 @@ public:
         draw(opt, gamesPlayed, gamesPerSecond, runningMatches);
     }
 
+    /* a status line, eg. while pausing - shown until it's changed */
+    void setStatus(const spsa::Optimizer& opt, std::string status, size_t gamesPlayed, double gamesPerSecond, size_t runningMatches)
+    {
+        {
+            std::scoped_lock lock(m_mutex);
+            /* plain output: one line per kind of status, not one per game */
+            const bool changed = m_status.substr(0, m_status.find(' ')) != status.substr(0, status.find(' '));
+            m_status = std::move(status);
+            if (!m_live) {
+                if (changed) {
+                    std::printf("%s\n", m_status.c_str());
+                }
+                std::fflush(stdout);
+                return;
+            }
+        }
+        update(opt, gamesPlayed, gamesPerSecond, {}, runningMatches);
+    }
+
 private:
     void draw(const spsa::Optimizer& opt, size_t gamesPlayed, double gamesPerSecond, size_t runningMatches)
     {
@@ -299,6 +390,9 @@ private:
         lines.push_back(std::format("  step {:>5}/{:<5} \x1b[32m{}\x1b[0m {:>5.1f}%", opt.iteration(), c.iterations, bar(fraction, 40), fraction * 100.0));
         lines.push_back(std::format("  games {} | {:.2f} games/s | eta {} | {} match{} running", gamesPlayed, gamesPerSecond,
             formatDuration(eta), runningMatches, runningMatches == 1 ? "" : "es"));
+        if (!m_status.empty()) {
+            lines.push_back(std::format("  \x1b[1m\x1b[33m{}\x1b[0m", m_status));
+        }
         lines.emplace_back();
 
         std::string results;
@@ -338,6 +432,7 @@ private:
     std::vector<std::deque<double>> m_history;
     std::deque<double> m_scores;
     std::vector<spsa::Outcome> m_last;
+    std::string m_status;
     size_t m_drawn {};
     std::mutex m_mutex;
 };
@@ -499,6 +594,7 @@ inline int runSpsa(const std::vector<std::string>& args)
         std::vector<spsa::Perturbation> perturbations;
         std::vector<spsa::Outcome> outcomes;
         size_t remaining;
+        size_t started = 0; /* games handed out */
     };
 
     std::mutex mutex;
@@ -509,8 +605,14 @@ inline int runSpsa(const std::vector<std::string>& args)
     size_t running = 0;
     size_t gamesPlayed = 0;
     bool stop = false;
+    bool pausing = false; /* first ctrl-c: the started steps are finished, then the tuning stops */
+    bool stopped = false; /* second ctrl-c: stopped at once, the running games are dropped */
     std::string failure;
     const auto start = std::chrono::steady_clock::now();
+    const auto gamesPerSecond = [&] {
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        return seconds > 0 ? static_cast<double>(gamesPlayed) / seconds : 0.0;
+    };
 
     /* queues the jobs of the next step - called with the mutex held */
     const auto queueStep = [&] {
@@ -530,6 +632,49 @@ inline int runSpsa(const std::vector<std::string>& args)
 
     dashboard.update(opt, 0, 0.0, {}, 0);
 
+    /* the games run in process groups of their own (see run), so ctrl-c only reaches meltune - handled here */
+    s_interrupts = 0;
+    struct sigaction action {};
+    struct sigaction previousInt {};
+    struct sigaction previousTerm {};
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = onInterrupt;
+    sigaction(SIGINT, &action, &previousInt);
+    action.sa_handler = onTerminate;
+    sigaction(SIGTERM, &action, &previousTerm);
+
+    std::jthread watcher([&](std::stop_token token) {
+        int handled = 0;
+        while (!token.stop_requested()) {
+            const int interrupts = s_interrupts.load();
+            if (interrupts > handled) {
+                handled = interrupts;
+                std::scoped_lock lock(mutex);
+                if (interrupts == 1 && !stop) {
+                    /* the steps nobody started a game of are dropped - they're played after the resume, with the
+                     * same perturbations (they're seeded by the step) */
+                    pausing = true;
+                    std::erase_if(queue, [&](const Job& job) { return steps.at(job.step).started == 0; });
+                    std::erase_if(steps, [](const auto& entry) { return entry.second.started == 0; });
+                    const size_t left = queue.size() + running;
+                    dashboard.setStatus(opt, std::format("pausing - finishing the started step{} ({} game{} left), ctrl-c again to stop now",
+                                                 steps.size() == 1 ? "" : "s", left, left == 1 ? "" : "s"),
+                        gamesPlayed, gamesPerSecond(), running);
+                    wake.notify_all();
+                } else if (interrupts >= 2) {
+                    if (!stopped) {
+                        stopped = true;
+                        stop = true;
+                        dashboard.setStatus(opt, "stopping - the running games are dropped", gamesPlayed, gamesPerSecond(), running);
+                        wake.notify_all();
+                    }
+                    signalChildren(interrupts == 2 ? SIGINT : SIGKILL);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+
     {
         std::vector<std::jthread> workers;
         for (size_t w = 0; w < slots; w++) {
@@ -543,17 +688,19 @@ inline int runSpsa(const std::vector<std::string>& args)
                     spsa::Perturbation pert;
                     {
                         std::unique_lock lock(mutex);
-                        wake.wait(lock, [&] { return stop || !queue.empty(); });
-                        if (stop) {
+                        wake.wait(lock, [&] { return stop || pausing || !queue.empty(); });
+                        if (stop || queue.empty()) {
                             break;
                         }
                         job = queue.front();
                         queue.pop_front();
-                        pert = steps.at(job.step).perturbations[job.perturbation];
+                        auto& step = steps.at(job.step);
+                        step.started++;
+                        pert = step.perturbations[job.perturbation];
                         running++;
 
-                        /* keep the queue filled with the next step, unless that's past the end */
-                        if (queue.empty() && nextStep < o.config.iterations) {
+                        /* keep the queue filled with the next step, unless that's past the end or pausing */
+                        if (queue.empty() && nextStep < o.config.iterations && !pausing) {
                             queueStep();
                             wake.notify_all();
                         }
@@ -573,6 +720,9 @@ inline int runSpsa(const std::vector<std::string>& args)
 
                     std::scoped_lock lock(mutex);
                     running--;
+                    if (stopped) {
+                        break;
+                    }
                     if (!outcome) {
                         failure = log;
                         stop = true;
@@ -587,6 +737,13 @@ inline int runSpsa(const std::vector<std::string>& args)
                     total.draws += outcome->draws;
                     gamesPlayed += outcome->games();
                     step.remaining--;
+
+                    if (pausing) {
+                        const size_t left = queue.size() + running;
+                        dashboard.setStatus(opt, std::format("pausing - finishing the started step{} ({} game{} left), ctrl-c again to stop now",
+                                                     steps.size() == 1 ? "" : "s", left, left == 1 ? "" : "s"),
+                            gamesPlayed, gamesPerSecond(), running);
+                    }
 
                     /* steps are applied in order, as soon as all their game pairs are in */
                     while (!steps.empty() && steps.begin()->first == opt.iteration() && steps.begin()->second.remaining == 0) {
@@ -624,6 +781,11 @@ inline int runSpsa(const std::vector<std::string>& args)
         wake.notify_all();
     }
 
+    watcher.request_stop();
+    watcher.join();
+    sigaction(SIGINT, &previousInt, nullptr);
+    sigaction(SIGTERM, &previousTerm, nullptr);
+
     if (!failure.empty()) {
         if (live) {
             std::printf("\x1b[?25h");
@@ -634,6 +796,13 @@ inline int runSpsa(const std::vector<std::string>& args)
 
     if (live) {
         std::printf("\x1b[?25h");
+    }
+
+    if ((pausing || stopped) && opt.iteration() < o.config.iterations) {
+        std::printf("\n%s at step %zu/%zu - run the same command again to continue (the state is in %s, the current values in %s)\n",
+            stopped ? "stopped (the running games were dropped)" : "paused after the started steps", opt.iteration(), o.config.iterations,
+            o.state.c_str(), o.out.c_str());
+        return 0;
     }
 
     std::printf("\ndone - the tuned values are in %s:\n\n%s", o.out.c_str(), spsa::toOpenBenchInput(opt.parameters()).c_str());

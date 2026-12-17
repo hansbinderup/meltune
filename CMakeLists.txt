@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(meltune VERSION 0.2.0 LANGUAGES CXX)
+project(meltune VERSION 0.2.1 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 find_package(Threads REQUIRED)
